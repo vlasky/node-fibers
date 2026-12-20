@@ -234,6 +234,41 @@ trampoline (int sig)
          "\tpopl %ecx\n"
          "\tjmpl *%ecx\n"
 
+       #elif __aarch64__
+
+         /* fibers: AAPCS64 callee-saved registers: x19-x28, fp (x29), lr (x30), d8-d15.
+          * x18 is reserved on Apple platforms and not touched. The frame is 160 bytes
+          * (keeps sp 16-byte aligned); coro_create builds one with lr = coro_init. */
+         #define NUM_SAVED 20
+         "\t.p2align 2\n"
+         "\tsub sp, sp, #160\n"
+         "\tstp x19, x20, [sp, #0]\n"
+         "\tstp x21, x22, [sp, #16]\n"
+         "\tstp x23, x24, [sp, #32]\n"
+         "\tstp x25, x26, [sp, #48]\n"
+         "\tstp x27, x28, [sp, #64]\n"
+         "\tstp x29, x30, [sp, #80]\n"
+         "\tstp d8, d9, [sp, #96]\n"
+         "\tstp d10, d11, [sp, #112]\n"
+         "\tstp d12, d13, [sp, #128]\n"
+         "\tstp d14, d15, [sp, #144]\n"
+         "\tmov x2, sp\n"
+         "\tstr x2, [x0]\n"
+         "\tldr x2, [x1]\n"
+         "\tmov sp, x2\n"
+         "\tldp x19, x20, [sp, #0]\n"
+         "\tldp x21, x22, [sp, #16]\n"
+         "\tldp x23, x24, [sp, #32]\n"
+         "\tldp x25, x26, [sp, #48]\n"
+         "\tldp x27, x28, [sp, #64]\n"
+         "\tldp x29, x30, [sp, #80]\n"
+         "\tldp d8, d9, [sp, #96]\n"
+         "\tldp d10, d11, [sp, #112]\n"
+         "\tldp d12, d13, [sp, #128]\n"
+         "\tldp d14, d15, [sp, #144]\n"
+         "\tadd sp, sp, #160\n"
+         "\tret\n"
+
        #else
          #error unsupported architecture
        #endif
@@ -359,6 +394,16 @@ coro_create (coro_context *ctx, coro_func coro, void *arg, void *sptr, size_t ss
   coro_setjmp (ctx->env, 0);
   ctx->env[JB_PC]                      = (__uint64_t)coro_init;
   ctx->env[JB_SP]                      = (__uint64_t)STACK_ADJUST_PTR (sptr, ssize) - sizeof (long);
+
+# elif CORO_ASM && __aarch64__
+
+  /* fibers: a zeroed register frame at the (16-byte aligned) top of the stack;
+   * coro_transfer's ret goes to the saved lr (slot 11) = coro_init, with fp = 0
+   * ending the frame chain. */
+  ctx->sp = (void **)(ssize + (char *)sptr);
+  ctx->sp -= NUM_SAVED;
+  memset (ctx->sp, 0, sizeof (*ctx->sp) * NUM_SAVED);
+  ctx->sp[11] = (void *)coro_init;
 
 # elif CORO_ASM
 
@@ -602,7 +647,7 @@ coro_destroy (coro_context *ctx)
 # undef CORO_GUARDPAGES
 #endif
 
-#if !__i386 && !__x86_64 && !__powerpc && !__m68k && !__alpha && !__mips && !__sparc64
+#if !__i386 && !__x86_64 && !__aarch64__ && !__powerpc && !__m68k && !__alpha && !__mips && !__sparc64 /* fibers: + aarch64 */
 # undef CORO_GUARDPAGES
 #endif
 

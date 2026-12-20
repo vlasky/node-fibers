@@ -6,7 +6,18 @@
     # (node-fibers: one page).
     'defines': ['CORO_ASM', 'CORO_GUARDPAGES=16'],
     'conditions': [
-      ['OS != "linux" or target_arch != "x64"', {'type': 'none', 'sources': []}],
+      ['not ((OS == "linux" and target_arch == "x64") or (OS == "mac" and target_arch == "arm64"))',
+        {'type': 'none', 'sources': []}],
+      # macOS arm64 (spike): 16 KiB pages, so 4 guard pages keep the 64 KiB guard region.
+      ['OS == "mac"', {
+        'defines!': ['CORO_GUARDPAGES=16'],
+        'defines': ['CORO_GUARDPAGES=4'],
+        'xcode_settings': {
+          'GCC_OPTIMIZATION_LEVEL': '2',
+          'OTHER_CFLAGS': ['-fstack-protector-strong'],
+          'OTHER_CPLUSPLUSFLAGS': ['-Wall', '-Wno-unused-parameter', '-Wno-cast-function-type'],
+        },
+      }],
     ],
     # -fcf-protection=none: a compiler that turns CET on by default (Ubuntu's does) would mark the
     # addon as fit for shadow stacks, which switching stacks by hand is not. Without the mark,

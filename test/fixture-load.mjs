@@ -47,7 +47,7 @@ switch (caseName) {
 	}
 
 	case "platform": {
-		Object.defineProperty(process, "platform", { value: "darwin" });
+		Object.defineProperty(process, "platform", { value: "freebsd" });
 		await load();
 		break;
 	}

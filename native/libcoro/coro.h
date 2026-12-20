@@ -307,6 +307,8 @@ void coro_stack_free (struct coro_stack *stack);
 #  define CORO_ASM 1
 # elif __APPLE__ && (__i386 || (__x86_64 && !__ILP32))
 #  define CORO_ASM 1
+# elif __APPLE__ && __aarch64__ /* fibers: hand-written arm64 switch in coro.c */
+#  define CORO_ASM 1
 # elif defined HAVE_UCONTEXT_H
 #  define CORO_UCONTEXT 1
 # elif defined HAVE_SETJMP_H && defined HAVE_SIGALTSTACK
@@ -377,7 +379,11 @@ struct coro_context
   void **sp; /* must be at offset 0 */
 };
 
+#if __aarch64__ /* fibers: regparm is x86-only */
+void __attribute__ ((__noinline__))
+#else
 void __attribute__ ((__noinline__, __regparm__(2)))
+#endif
 coro_transfer (coro_context *prev, coro_context *next);
 
 # define coro_destroy(ctx) (void *)(ctx)

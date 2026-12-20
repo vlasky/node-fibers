@@ -156,7 +156,9 @@ Coroutine* Coroutine::create_fiber(entry_t* entry, void* arg) {
 // few KiB. With the default stack size, 1 stack in 32 starts on such a boundary. The call fails
 // where the kernel has no huge pages, which is fine.
 static void no_huge_pages(coro_stack& stack) {
+#ifdef MADV_NOHUGEPAGE  // Linux only; macOS has no transparent huge pages
 	(void)madvise(stack.sptr, stack.ssze, MADV_NOHUGEPAGE);
+#endif
 }
 
 // A new stack, with a context that starts at trampoline().
@@ -183,7 +185,11 @@ void Coroutine::release_stack() {
 	void* p = mmap(stack.sptr, stack.ssze, PROT_NONE,
 		MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
 	if (p == MAP_FAILED) {
+#ifdef MADV_FREE_REUSABLE  // macOS: MADV_DONTNEED does not give the pages back
+		(void)madvise(stack.sptr, stack.ssze, MADV_FREE_REUSABLE);
+#else
 		(void)madvise(stack.sptr, stack.ssze, MADV_DONTNEED);
+#endif
 	}
 }
 

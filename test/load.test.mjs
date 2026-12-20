@@ -51,27 +51,35 @@ describe("loading the package", () => {
 		});
 		observed.match(
 			report.error.message,
-			/x64 Linux only \(this is darwin-x64\)/,
+			/\(this is freebsd-\w+\)/,
 		);
 	});
 
 	test("on another platform the install script builds nothing and succeeds", () => {
 		// An app that also runs there must be able to install its dependencies (README: Install).
-		const asDarwin =
-			'data:text/javascript,Object.defineProperty(process,"platform",{value:"darwin"})';
+		const asFreebsd =
+			'data:text/javascript,Object.defineProperty(process,"platform",{value:"freebsd"})';
 		const result = spawnSync(
 			process.execPath,
-			["--import", asDarwin, join(rootDir, "scripts", "install.mjs")],
+			["--import", asFreebsd, join(rootDir, "scripts", "install.mjs")],
 			{ encoding: "utf8" },
 		);
 		assert.equal(result.status, 0, `stderr:\n${result.stderr}`);
-		observed.match(result.stdout, /darwin-x64 is not supported/);
+		observed.match(result.stdout, /freebsd-\w+ is not supported/);
 	});
 
 	test("a stripped node binary throws ERR_FIBER_UNSUPPORTED_NODE", async () => {
 		const node = join(tmpDir(), "node");
 		copyFileSync(process.execPath, node);
-		execFileSync("strip", [node]);
+		if (process.platform === "darwin") {
+			// -x: local symbols (V8's thread-locals are local). A full strip also breaks dyld's
+			// lookup of node's exports for addons. strip invalidates the code signature, and macOS
+			// kills an unsigned arm64 binary on launch.
+			execFileSync("strip", ["-x", node]);
+			execFileSync("codesign", ["--force", "--sign", "-", node]);
+		} else {
+			execFileSync("strip", [node]);
+		}
 		const result = await runChild(FIXTURE, {
 			caseName: "stripped-node",
 			execPath: node,

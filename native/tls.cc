@@ -2,16 +2,24 @@
 #include "tls.h"
 
 #include <cxxabi.h>
-#include <elf.h>
 #include <fcntl.h>
-#include <link.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#else
+#include <elf.h>
+#include <link.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 namespace fibers {
 
@@ -138,6 +146,270 @@ std::string Demangle(const char* sym) {
   free(d);
   return out;
 }
+
+#if defined(__APPLE__)
+// --- macOS (Mach-O) ----------------------------------------------------------
+//
+// Every `thread_local` of an image has a descriptor in its S_THREAD_LOCAL_VARIABLES
+// section (__DATA,__thread_vars) whose first word is a thunk: thunk(descriptor)
+// returns the variable's address on the calling thread. dyld allocates one block
+// per image and thread, laid out like the image's template (__thread_data +
+// __thread_bss), so the variables keep the same distance from each other on
+// every thread. The rest of the descriptor is dyld's business: its layout
+// changed (macOS 15's dyld packs key, offset and a pointer to the initial
+// content differently from the documented { thunk, key, offset }), so only the
+// thunk is used.
+//
+// The "thread pointer" here is the address of the lowest variable on this thread
+// (the start of the block), and tp_offset is a variable's distance from it,
+// measured on the thread that loads the addon and verified on every JS thread
+// (VerifyThreadBlock). All fibers of a JS thread run on one OS thread, so the
+// block does not change between fibers.
+//
+// Mach-O symbols have no size. Each variable's initial storage in the template
+// has a "<symbol>$tlv$init" symbol; a variable's size is the distance from its
+// own to the next one (or to the end of the template), which may include
+// padding. Swapping or checking that padding is harmless; roles with a known
+// size are trimmed to it. The measured block layout must match the template
+// (checked per variable).
+struct TlvDescriptor {
+  void* (*thunk)(TlvDescriptor*);
+};
+
+TlvDescriptor* g_base_desc = nullptr;  // the lowest variable
+struct NamedDesc {
+  TlvDescriptor* desc;
+  intptr_t offset;
+};
+std::vector<NamedDesc> g_named_descs;
+
+char* Resolve(TlvDescriptor* d) { return static_cast<char*>(d->thunk(d)); }
+
+size_t RoleSize(TlsRole role) {
+  switch (role) {
+    case TlsRole::kThreadId: return 4;
+    case TlsRole::kStackStart: return 8;
+    case TlsRole::kAssertData: return 4;
+    case TlsRole::kCurrentIsolate: return 8;
+    case TlsRole::kNone: return 0;
+  }
+  return 0;
+}
+
+}  // namespace
+
+char* ThreadPointer() { return Resolve(g_base_desc); }
+
+// Every variable at its measured distance from the block start on this thread.
+std::string VerifyThreadBlock() {
+  char* base = ThreadPointer();
+  for (const NamedDesc& n : g_named_descs) {
+    if (Resolve(n.desc) != base + n.offset) {
+      return "thread-local layout differs on this thread from the thread that loaded fibers";
+    }
+  }
+  return "";
+}
+
+TlsLayout DiscoverTls() {
+  TlsLayout out;
+  const mach_header_64* header = nullptr;
+  intptr_t slide = 0;
+  for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+    auto* h = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(i));
+    if (h != nullptr && h->magic == MH_MAGIC_64 && h->filetype == MH_EXECUTE) {
+      header = h;
+      slide = _dyld_get_image_vmaddr_slide(i);
+      break;
+    }
+  }
+  if (header == nullptr) {
+    out.error = "cannot find the main executable's Mach-O header";
+    return out;
+  }
+
+  const segment_command_64* linkedit = nullptr;
+  const symtab_command* symtab = nullptr;
+  const section_64* tlv_vars = nullptr;
+  uint32_t tlv_vars_ordinal = 0;  // 1-based section number, as in nlist::n_sect
+  uint64_t template_start = UINT64_MAX, template_end = 0;
+  std::vector<uint32_t> template_ordinals;
+  uint32_t ordinal = 0;
+  auto* lc = reinterpret_cast<const load_command*>(header + 1);
+  for (uint32_t i = 0; i < header->ncmds; i++) {
+    if (lc->cmd == LC_SEGMENT_64) {
+      auto* seg = reinterpret_cast<const segment_command_64*>(lc);
+      if (strncmp(seg->segname, SEG_LINKEDIT, sizeof seg->segname) == 0) linkedit = seg;
+      auto* sect = reinterpret_cast<const section_64*>(seg + 1);
+      for (uint32_t j = 0; j < seg->nsects; j++, sect++) {
+        ordinal++;
+        uint32_t type = sect->flags & SECTION_TYPE;
+        if (type == S_THREAD_LOCAL_VARIABLES) {
+          if (tlv_vars != nullptr) {
+            out.error = "the executable has more than one thread-local variables section";
+            return out;
+          }
+          tlv_vars = sect;
+          tlv_vars_ordinal = ordinal;
+        } else if (type == S_THREAD_LOCAL_REGULAR || type == S_THREAD_LOCAL_ZEROFILL) {
+          template_ordinals.push_back(ordinal);
+          template_start = std::min<uint64_t>(template_start, sect->addr);
+          template_end = std::max<uint64_t>(template_end, sect->addr + sect->size);
+        }
+      }
+    } else if (lc->cmd == LC_SYMTAB) {
+      symtab = reinterpret_cast<const symtab_command*>(lc);
+    }
+    lc = reinterpret_cast<const load_command*>(reinterpret_cast<const char*>(lc) + lc->cmdsize);
+  }
+  if (tlv_vars == nullptr || template_end == 0) {
+    out.error = "the executable has no thread-local variables";
+    return out;
+  }
+  if (symtab == nullptr || linkedit == nullptr || symtab->nsyms == 0) {
+    out.error =
+        "the node executable has no symbol table (stripped binary); fibers "
+        "needs it to find V8's thread-locals";
+    return out;
+  }
+
+  // The symbol table is mapped with __LINKEDIT.
+  const char* linkedit_base =
+      reinterpret_cast<const char*>(linkedit->vmaddr + slide - linkedit->fileoff);
+  auto* syms = reinterpret_cast<const nlist_64*>(linkedit_base + symtab->symoff);
+  const char* strings = linkedit_base + symtab->stroff;
+  const uint64_t vars_start = tlv_vars->addr + slide;
+  const uint64_t vars_end = vars_start + tlv_vars->size;
+  struct Found {
+    const char* raw;
+    TlvDescriptor* desc;
+    char* addr;
+  };
+  std::vector<Found> found;
+  // Every storage chunk of the template has a "<descriptor symbol>$tlv$init"
+  // symbol, also chunks whose descriptor the linker dropped (duplicate
+  // template instantiations): their addresses are the size boundaries.
+  // Descriptor symbol -> template addresses. Duplicate instantiations (Turboshaft's
+  // ContextualVariable) leave several chunks with the same name; the descriptor uses
+  // the one at its measured offset.
+  std::unordered_map<std::string, std::vector<uint64_t>> init_addr;
+  std::vector<uint64_t> bounds;
+  const std::string kInitSuffix = "$tlv$init";
+  for (uint32_t i = 0; i < symtab->nsyms; i++) {
+    const nlist_64& s = syms[i];
+    if ((s.n_type & N_STAB) != 0 || (s.n_type & N_TYPE) != N_SECT ||
+        s.n_un.n_strx >= symtab->strsize) {
+      continue;
+    }
+    if (std::find(template_ordinals.begin(), template_ordinals.end(), s.n_sect) !=
+        template_ordinals.end()) {
+      std::string name = strings + s.n_un.n_strx;
+      if (name.size() > kInitSuffix.size() &&
+          name.compare(name.size() - kInitSuffix.size(), kInitSuffix.size(), kInitSuffix) == 0) {
+        init_addr[name.substr(0, name.size() - kInitSuffix.size())].push_back(s.n_value);
+      }
+      bounds.push_back(s.n_value);
+      continue;
+    }
+    if (s.n_sect != tlv_vars_ordinal) continue;
+    uint64_t addr = s.n_value + slide;
+    if (addr < vars_start || addr >= vars_end) {
+      out.error = "a thread-local symbol does not point into the descriptor section";
+      return out;
+    }
+    auto* desc = reinterpret_cast<TlvDescriptor*>(addr);
+    found.push_back({strings + s.n_un.n_strx, desc, Resolve(desc)});
+  }
+  if (found.empty()) {
+    out.error =
+        "the node executable's symbol table has no thread-local variables "
+        "(stripped binary); fibers needs them";
+    return out;
+  }
+
+  char* lo = found[0].addr;
+  size_t lo_index = 0;
+  for (size_t i = 0; i < found.size(); i++) {
+    if (found[i].addr < lo) {
+      lo = found[i].addr;
+      lo_index = i;
+    }
+  }
+  std::sort(bounds.begin(), bounds.end());
+  bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
+  if (init_addr.empty()) {
+    out.error =
+        "the node executable has no local thread-local symbols (stripped binary); "
+        "fibers needs them to find V8's thread-locals";
+    return out;
+  }
+  auto lo_init = init_addr.find(found[lo_index].raw);
+  if (lo_init == init_addr.end() || lo_init->second.size() != 1) {
+    out.error = std::string("no unique $tlv$init symbol for the lowest thread-local ") +
+                found[lo_index].raw;
+    return out;
+  }
+  const uint64_t lo_template = lo_init->second[0];
+  std::vector<size_t> sizes;
+  size_t unique_checked = 0;
+  for (const Found& f : found) {
+    auto it = init_addr.find(f.raw);
+    if (it == init_addr.end()) {
+      out.error = std::string("no $tlv$init symbol for the thread-local ") + f.raw;
+      return out;
+    }
+    // The block is laid out like the template.
+    uint64_t want = lo_template + static_cast<uint64_t>(f.addr - lo);
+    if (std::find(it->second.begin(), it->second.end(), want) == it->second.end()) {
+      out.error = std::string("the thread-local ") + f.raw +
+                  " is not where the TLS template puts it";
+      return out;
+    }
+    if (it->second.size() == 1) unique_checked++;
+    auto next = std::upper_bound(bounds.begin(), bounds.end(), want);
+    sizes.push_back((next == bounds.end() ? template_end : *next) - want);
+  }
+  // The match proves the layout only through variables with one candidate.
+  if (unique_checked < found.size() / 2) {
+    out.error = "too few uniquely named thread-locals to verify the TLS layout";
+    return out;
+  }
+
+  g_base_desc = found[lo_index].desc;
+  for (size_t fi = 0; fi < found.size(); fi++) {
+    const Found& f = found[fi];
+    const char* raw = f.raw;
+    if (raw[0] == '_') raw++;  // Mach-O C symbol prefix
+    TlsVar v;
+    v.name = Demangle(raw);
+    v.size = sizes[fi];
+    v.tp_offset = f.addr - lo;
+    bool matched = false;
+    for (const Rule& r : kRules) {
+      if (Matches(r.name, v.name)) {
+        v.cls = r.cls;
+        v.role = r.role;
+        v.why = r.why;
+        matched = true;
+        break;
+      }
+    }
+    size_t want = RoleSize(v.role);
+    if (want != 0 && v.size >= want) v.size = want;
+    bool dup = false;
+    for (auto& e : out.vars) {
+      if (e.name == v.name && e.tp_offset == v.tp_offset) dup = true;
+    }
+    if (dup) continue;
+    g_named_descs.push_back({f.desc, v.tp_offset});
+    if (!matched) out.unknown.push_back(v.name);
+    out.vars.push_back(v);
+  }
+  return out;
+}
+
+
+#else  // Linux (ELF)
 
 bool PRead(int fd, void* buf, size_t len, off_t off) {
   char* p = static_cast<char*>(buf);
@@ -269,7 +541,7 @@ TlsLayout DiscoverTls() {
   }
   return out;
 }
-
+#endif
 
 // ---------------------------------------------------------------------------
 // Swapping and checking (process-wide layout, computed once).
@@ -452,6 +724,10 @@ std::string SetUpLayout() {
 // g_current_isolate_ must hold the isolate this thread runs, and the
 // must-be-zero variables must be zero while JS runs.
 std::string SelfCheck(void* isolate) {
+#if defined(__APPLE__)
+  std::string block = VerifyThreadBlock();
+  if (!block.empty()) return "self-check failed: " + block;
+#endif
   void* seen;
   memcpy(&seen, ThreadPointer() + g_current_isolate_offset, sizeof seen);
   if (seen != isolate) {

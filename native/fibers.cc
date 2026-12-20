@@ -71,7 +71,13 @@ constexpr size_t kCppStackReserve = 1024 * 1024;
 
 // What V8 gets as the size of every thread's stack below its stack start (see
 // SetFiberStackLimit): larger than any stack, smaller than any stack's address.
+#if defined(__APPLE__)
+// macOS arm64: stacks live far lower than on Linux (the main thread's near 6 GiB), so 2^36 would
+// wrap below zero. User addresses start at 4 GiB (__PAGEZERO), and no stack exceeds 1 GiB + 1 MiB.
+constexpr size_t kCentralStackSize = size_t{1} << 32;
+#else
 constexpr size_t kCentralStackSize = size_t{1} << 36;
+#endif
 
 /**
  * Sets the JS stack limit of the running fiber.

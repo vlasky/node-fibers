@@ -56,7 +56,8 @@ struct TlsLayout {
   std::string error;                 // non-empty: discovery failed
 };
 
-// Reads /proc/self/exe once. Must run on a thread that has entered the
+// Reads the executable's symbol table once (Linux: /proc/self/exe; macOS: the
+// in-memory LC_SYMTAB of the main image). Must run on a thread that has entered the
 // isolate (for the self-check done by the caller).
 TlsLayout DiscoverTls();
 
@@ -95,10 +96,19 @@ void CheckTlsBeforeSwitch();
 // completely; call after the full Exit, before the Unlocker.
 void CheckTlsAfterExit();
 
+// The base address that every TlsVar::tp_offset is relative to, on the calling
+// OS thread.
+#if defined(__APPLE__)
+// Mach-O: thread-locals live in a per-thread block that dyld allocates (one
+// pthread key per image), not at a fixed offset from the thread pointer. The
+// base is this thread's block of the executable (see tls.cc).
+char* ThreadPointer();
+#else
 inline char* ThreadPointer() {
   char* tp;
   asm volatile("mov %%fs:0, %0" : "=r"(tp));
   return tp;
 }
+#endif
 
 }  // namespace fibers

@@ -51,10 +51,12 @@ if (loadedFrom !== undefined) {
 	);
 }
 
-if (process.platform !== "linux" || process.arch !== "x64") {
+const supportedTargets = ["linux-x64", "darwin-arm64"];
+
+if (!supportedTargets.includes(`${process.platform}-${process.arch}`)) {
 	throw codedError(
 		new Error(
-			`fibers supports x64 Linux only (this is ${process.platform}-${process.arch})`,
+			`fibers supports x64 Linux and arm64 macOS only (this is ${process.platform}-${process.arch})`,
 		),
 		"ERR_FIBER_UNSUPPORTED_PLATFORM",
 	);
