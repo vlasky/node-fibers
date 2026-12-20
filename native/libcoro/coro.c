@@ -123,6 +123,9 @@ trampoline (int sig)
 
   asm (
        "\t.text\n"
+       #if __aarch64__
+       "\t.p2align 2\n" /* fibers: before the label, not after it */
+       #endif
        #if _WIN32 || __CYGWIN__ || __APPLE__
        "\t.globl _coro_transfer\n"
        "_coro_transfer:\n"
@@ -240,7 +243,6 @@ trampoline (int sig)
           * x18 is reserved on Apple platforms and not touched. The frame is 160 bytes
           * (keeps sp 16-byte aligned); coro_create builds one with lr = coro_init. */
          #define NUM_SAVED 20
-         "\t.p2align 2\n"
          "\tsub sp, sp, #160\n"
          "\tstp x19, x20, [sp, #0]\n"
          "\tstp x21, x22, [sp, #16]\n"

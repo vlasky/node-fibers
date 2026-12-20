@@ -175,6 +175,9 @@ std::string Demangle(const char* sym) {
 struct TlvDescriptor {
   void* (*thunk)(TlvDescriptor*);
 };
+// Size of a descriptor in __thread_vars: { thunk, key, offset } in the SDK's
+// mach-o/loader.h, and still 3 words with macOS 15's repacked fields.
+constexpr uint64_t kTlvStride = 3 * sizeof(void*);
 
 TlvDescriptor* g_base_desc = nullptr;  // the lowest variable
 struct NamedDesc {
@@ -313,12 +316,32 @@ TlsLayout DiscoverTls() {
     }
     if (s.n_sect != tlv_vars_ordinal) continue;
     uint64_t addr = s.n_value + slide;
-    if (addr < vars_start || addr >= vars_end) {
-      out.error = "a thread-local symbol does not point into the descriptor section";
+    // Descriptors are 3 words; a symbol inside one would make Resolve() call its
+    // second word.
+    if (addr < vars_start || addr >= vars_end || (addr - vars_start) % kTlvStride != 0) {
+      out.error = "a thread-local symbol does not point at a descriptor";
       return out;
     }
     auto* desc = reinterpret_cast<TlvDescriptor*>(addr);
     found.push_back({strings + s.n_un.n_strx, desc, Resolve(desc)});
+  }
+  // Every descriptor must be named: an unnamed one would be neither classified
+  // nor reported as unknown (on Linux every STT_TLS symbol is checked).
+  if (tlv_vars->size % kTlvStride != 0) {
+    out.error = "the thread-local descriptor section is not a whole number of descriptors";
+    return out;
+  }
+  {
+    std::vector<TlvDescriptor*> named;
+    for (const Found& f : found) named.push_back(f.desc);
+    std::sort(named.begin(), named.end());
+    named.erase(std::unique(named.begin(), named.end()), named.end());
+    if (!found.empty() && named.size() != tlv_vars->size / kTlvStride) {
+      out.error =
+          "the node executable's symbol table names only some of its thread-local "
+          "variables (partly stripped binary); fibers needs all of them";
+      return out;
+    }
   }
   if (found.empty()) {
     out.error =

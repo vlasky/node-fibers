@@ -13,9 +13,10 @@
         'defines!': ['CORO_GUARDPAGES=16'],
         'defines': ['CORO_GUARDPAGES=4'],
         'xcode_settings': {
-          'GCC_OPTIMIZATION_LEVEL': '2',
           'OTHER_CFLAGS': ['-fstack-protector-strong'],
-          'OTHER_CPLUSPLUSFLAGS': ['-Wall', '-Wno-unused-parameter', '-Wno-cast-function-type'],
+          # Replaces OTHER_CFLAGS for C++ files, so the protector flag is repeated.
+          'OTHER_CPLUSPLUSFLAGS': ['-fstack-protector-strong', '-Wall', '-Wno-unused-parameter',
+                                   '-Wno-cast-function-type'],
         },
       }],
     ],

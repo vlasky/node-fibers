@@ -81,7 +81,7 @@ function fromRequireCaller(error: Error): Error {
 	while (
 		userFrame >= 0 &&
 		userFrame < lines.length &&
-		/\(node:|at node:/.test(lines[userFrame] ?? "")
+		/^\s+at (?:.* \()?node:/.test(lines[userFrame] ?? "")
 	) {
 		userFrame++;
 	}
