@@ -235,7 +235,7 @@ TlsLayout DiscoverTls() {
   const symtab_command* symtab = nullptr;
   const section_64* tlv_vars = nullptr;
   uint32_t tlv_vars_ordinal = 0;  // 1-based section number, as in nlist::n_sect
-  uint64_t template_start = UINT64_MAX, template_end = 0;
+  uint64_t template_end = 0;
   std::vector<uint32_t> template_ordinals;
   uint32_t ordinal = 0;
   auto* lc = reinterpret_cast<const load_command*>(header + 1);
@@ -256,7 +256,6 @@ TlsLayout DiscoverTls() {
           tlv_vars_ordinal = ordinal;
         } else if (type == S_THREAD_LOCAL_REGULAR || type == S_THREAD_LOCAL_ZEROFILL) {
           template_ordinals.push_back(ordinal);
-          template_start = std::min<uint64_t>(template_start, sect->addr);
           template_end = std::max<uint64_t>(template_end, sect->addr + sect->size);
         }
       }
@@ -366,13 +365,22 @@ TlsLayout DiscoverTls() {
         "fibers needs them to find V8's thread-locals";
     return out;
   }
-  auto lo_init = init_addr.find(found[lo_index].raw);
-  if (lo_init == init_addr.end() || lo_init->second.size() != 1) {
-    out.error = std::string("no unique $tlv$init symbol for the lowest thread-local ") +
-                found[lo_index].raw;
+  // Template address of the block start: from any variable with one $tlv$init
+  // candidate (duplicate names, as Turboshaft's, can't anchor the layout).
+  uint64_t lo_template = 0;
+  bool anchored = false;
+  for (const Found& f : found) {
+    auto it = init_addr.find(f.raw);
+    if (it != init_addr.end() && it->second.size() == 1) {
+      lo_template = it->second[0] - static_cast<uint64_t>(f.addr - lo);
+      anchored = true;
+      break;
+    }
+  }
+  if (!anchored) {
+    out.error = "no uniquely named thread-local to anchor the TLS template";
     return out;
   }
-  const uint64_t lo_template = lo_init->second[0];
   std::vector<size_t> sizes;
   size_t unique_checked = 0;
   for (const Found& f : found) {

@@ -200,6 +200,11 @@ bool Coroutine::reacquire_stack() {
 	if (mprotect(stack.sptr, stack.ssze, PROT_READ | PROT_WRITE) != 0) {
 		return false;
 	}
+#ifdef MADV_FREE_REUSE
+	// macOS: undoes MADV_FREE_REUSABLE if release_stack() had to fall back to it (page
+	// accounting); harmless after the usual fresh mapping.
+	(void)madvise(stack.sptr, stack.ssze, MADV_FREE_REUSE);
+#endif
 	// release_stack() replaced the mapping, and its advice with it.
 	no_huge_pages(stack);
 	start_context();

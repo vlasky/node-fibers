@@ -9,7 +9,7 @@
       ['not ((OS == "linux" and target_arch == "x64") or (OS == "mac" and target_arch == "arm64"))',
         {'type': 'none', 'sources': []}],
       # macOS arm64 (spike): 16 KiB pages, so 4 guard pages keep the 64 KiB guard region.
-      ['OS == "mac"', {
+      ['OS == "mac" and target_arch == "arm64"', {
         'defines!': ['CORO_GUARDPAGES=16'],
         'defines': ['CORO_GUARDPAGES=4'],
         'xcode_settings': {

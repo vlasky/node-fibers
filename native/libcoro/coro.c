@@ -81,7 +81,12 @@ static coro_func coro_init_func;
 static void *coro_init_arg;
 static coro_context *new_coro, *create_coro;
 
+#if __aarch64__
+/* fibers: entered from coro_start_arm64 (asm below), not only from C */
+static void __attribute__ ((used, noinline))
+#else
 static void
+#endif
 coro_init (void)
 {
   volatile coro_func func = coro_init_func;
@@ -270,6 +275,14 @@ trampoline (int sig)
          "\tldp d14, d15, [sp, #144]\n"
          "\tadd sp, sp, #160\n"
          "\tret\n"
+         /* fibers: a new stack's first coro_transfer returns here (saved lr). It clears lr
+          * before entering coro_init, so coro_init's frame record is { fp = 0, lr = 0 } and
+          * unwinders stop there, instead of seeing a return into coro_init itself. */
+         "\t.p2align 2\n"
+         "\t.private_extern _coro_start_arm64\n"
+         "_coro_start_arm64:\n"
+         "\tmov x30, xzr\n"
+         "\tb _coro_init\n"
 
        #else
          #error unsupported architecture
@@ -399,13 +412,14 @@ coro_create (coro_context *ctx, coro_func coro, void *arg, void *sptr, size_t ss
 
 # elif CORO_ASM && __aarch64__
 
+  extern void coro_start_arm64 (void);
   /* fibers: a zeroed register frame at the (16-byte aligned) top of the stack;
-   * coro_transfer's ret goes to the saved lr (slot 11) = coro_init, with fp = 0
+   * coro_transfer's ret goes to the saved lr (slot 11) = coro_start_arm64, with fp = 0
    * ending the frame chain. */
   ctx->sp = (void **)(ssize + (char *)sptr);
   ctx->sp -= NUM_SAVED;
   memset (ctx->sp, 0, sizeof (*ctx->sp) * NUM_SAVED);
-  ctx->sp[11] = (void *)coro_init;
+  ctx->sp[11] = (void *)coro_start_arm64;
 
 # elif CORO_ASM
 

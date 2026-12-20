@@ -73,7 +73,11 @@ constexpr size_t kCppStackReserve = 1024 * 1024;
 // SetFiberStackLimit): larger than any stack, smaller than any stack's address.
 #if defined(__APPLE__)
 // macOS arm64: stacks live far lower than on Linux (the main thread's near 6 GiB), so 2^36 would
-// wrap below zero. User addresses start at 4 GiB (__PAGEZERO), and no stack exceeds 1 GiB + 1 MiB.
+// wrap below zero. User addresses start at 4 GiB (__PAGEZERO, and node's image above it); V8
+// subtracts this plus a 40 KiB margin from a stack start. Fiber stacks are at most 1 GiB + 1 MiB.
+// Known limit (spike): a worker with resourceLimits.stackSizeMb above 4096 that recurses deeper
+// than 4 GiB after a fiber ran aborts on Node 26 (IsOnCentralStack). No constant satisfies both
+// bounds for unlimited worker stacks; Linux has the same limit at 64 GiB.
 constexpr size_t kCentralStackSize = size_t{1} << 32;
 #else
 constexpr size_t kCentralStackSize = size_t{1} << 36;
