@@ -68,29 +68,54 @@ const requireInProgressError = (filename: string): Error =>
 	);
 
 /**
- * A stack frame of Node's own code: its location, the last parenthesised group, is a node: URL
- * ("fn (node:internal/...)", "fn (node:diagnostics_channel:...)"), or the frame is only a
- * location ("at node:internal/..."), or it is code that Node's own code passed to eval.
+ * The node: module named by a stack frame's location (its last parenthesised group, as in
+ * "fn (node:internal/...)" or "fn (node:diagnostics_channel:...)"), by a frame that is only a
+ * location ("at node:internal/..."), or by the origin of code passed to eval ("eval at fn
+ * (node:...)"). Undefined for other frames.
  */
-const NODE_FRAME = /\(node:[^()]*\)$|^\s+at (?:async )?node:|\(eval at [^()]* \(node:/;
+const NODE_LOCATION =
+	/\(node:([^():]+)[^()]*\)$|^\s+at (?:async )?node:([^():\s]+)|\(eval at [^()]* \(node:([^():]+)/;
+
+function nodeModuleOf(line: string): string | undefined {
+	const match = NODE_LOCATION.exec(line);
+	return match?.[1] ?? match?.[2] ?? match?.[3];
+}
+
+/** Node's own code: internal modules, and built-ins (not a vm script named "node:..."). */
+function isNodeFrame(line: string): boolean {
+	const name = nodeModuleOf(line);
+	return (
+		name !== undefined &&
+		(name.startsWith("internal/") || Module.isBuiltin(`node:${name}`))
+	);
+}
+
+function isInternalFrame(line: string): boolean {
+	return nodeModuleOf(line)?.startsWith("internal/") ?? false;
+}
 
 /**
  * The stack of an error thrown in Module._load, starting at the code that called require(): the
- * require function is a closure per module, so drop Node's frames above it instead (node:internal/*,
- * and node:diagnostics_channel where Node 24 traces module loads).
+ * require function is a closure per module, so drop Node's frames above it instead: internal
+ * modules, and built-ins such as node:diagnostics_channel, through which Node 24 traces module
+ * loads. If every captured frame is Node's (require called by a built-in, such as an
+ * EventEmitter listener, within Error.stackTraceLimit), only the internal ones are dropped.
  */
 function fromRequireCaller(error: Error): Error {
 	Error.captureStackTrace(error, moduleInternals._load);
 	const lines = String(error.stack).split("\n");
 	const firstFrame = lines.findIndex((line) => line.startsWith("    at "));
-	let userFrame = firstFrame;
+	const skip = (isOurs: (line: string) => boolean): number => {
+		let frame = firstFrame;
+		while (frame >= 0 && frame < lines.length && isOurs(lines[frame] ?? "")) {
+			frame++;
+		}
+		return frame;
+	};
+	let userFrame = skip(isNodeFrame);
 
-	while (
-		userFrame >= 0 &&
-		userFrame < lines.length &&
-		NODE_FRAME.test(lines[userFrame] ?? "")
-	) {
-		userFrame++;
+	if (userFrame >= lines.length) {
+		userFrame = skip(isInternalFrame);
 	}
 
 	if (firstFrame >= 0 && userFrame < lines.length) {
