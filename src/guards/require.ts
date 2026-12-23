@@ -68,6 +68,13 @@ const requireInProgressError = (filename: string): Error =>
 	);
 
 /**
+ * A stack frame of Node's own code: its location, the last parenthesised group, is a node: URL
+ * ("fn (node:internal/...)", "fn (node:diagnostics_channel:...)"), or the frame is only a
+ * location ("at node:internal/..."), or it is code that Node's own code passed to eval.
+ */
+const NODE_FRAME = /\(node:[^()]*\)$|^\s+at (?:async )?node:|\(eval at [^()]* \(node:/;
+
+/**
  * The stack of an error thrown in Module._load, starting at the code that called require(): the
  * require function is a closure per module, so drop Node's frames above it instead (node:internal/*,
  * and node:diagnostics_channel where Node 24 traces module loads).
@@ -81,7 +88,7 @@ function fromRequireCaller(error: Error): Error {
 	while (
 		userFrame >= 0 &&
 		userFrame < lines.length &&
-		/^\s+at (?:.* \()?node:/.test(lines[userFrame] ?? "")
+		NODE_FRAME.test(lines[userFrame] ?? "")
 	) {
 		userFrame++;
 	}
