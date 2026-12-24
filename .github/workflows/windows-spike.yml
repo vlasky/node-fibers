@@ -1,0 +1,41 @@
+name: Windows spike
+
+# SPIKE: fibers on Windows x64 with the official Node 24 and 26 builds. The thread-local
+# table (native/win_tls_table.h) is generated for exact builds, so the versions are pinned.
+on:
+  push:
+    branches: ["spike/windows-x64"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["24.24.0", "26.15.1"]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - name: Tools
+        shell: pwsh
+        run: |
+          node -p "process.version + ' ' + process.arch + ' ' + process.execPath"
+          Get-Command llvm-pdbutil -ErrorAction SilentlyContinue | Format-List
+          if (Test-Path "C:\Program Files\LLVM\bin\llvm-pdbutil.exe") { "llvm-pdbutil present in LLVM" } else { "no llvm-pdbutil in C:\Program Files\LLVM\bin" }
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run build
+      - name: Smoke
+        run: node --expose-gc scripts/win-smoke.cjs
+      - name: Test
+        run: node --expose-gc --test --test-reporter=spec "test/*.test.mjs"

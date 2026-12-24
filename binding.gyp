@@ -6,8 +6,19 @@
     # (node-fibers: one page).
     'defines': ['CORO_ASM', 'CORO_GUARDPAGES=16'],
     'conditions': [
-      ['not ((OS == "linux" and target_arch == "x64") or (OS == "mac" and target_arch == "arm64"))',
+      ['not ((OS == "linux" and target_arch == "x64") or (OS == "mac" and target_arch == "arm64") or (OS == "win" and target_arch == "x64"))',
         {'type': 'none', 'sources': []}],
+      # Windows x64 (SPIKE): Windows fibers (CreateFiberEx / SwitchToFiber) instead of libcoro.
+      ['OS == "win"', {
+        'sources!': ['native/libcoro/coro.c'],
+        'defines!': ['CORO_ASM', 'CORO_GUARDPAGES=16'],
+        'defines': ['_CRT_SECURE_NO_WARNINGS', '_CRT_NONSTDC_NO_DEPRECATE'],
+        'msvs_settings': {
+          'VCCLCompilerTool': {
+            'AdditionalOptions': ['/std:c++20', '/W3'],
+          },
+        },
+      }],
       # macOS arm64 (spike): 16 KiB pages, so 4 guard pages keep the 64 KiB guard region.
       ['OS == "mac" and target_arch == "arm64"', {
         'defines!': ['CORO_GUARDPAGES=16'],

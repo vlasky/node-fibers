@@ -6,7 +6,9 @@
 #include <node.h>
 #include <stdlib.h>
 #include <string>
+#if !defined(_WIN32)
 #include "libcoro/coro.h"
+#endif
 #include "tls.h"
 
 class Coroutine {
@@ -14,8 +16,17 @@ class Coroutine {
 		typedef void(entry_t)(void*);
 
 	private:
+#if defined(_WIN32)
+		// SPIKE: a Windows fiber (CreateFiberEx), which keeps the TEB's stack fields
+		// (StackBase/StackLimit/DeallocationStack) in step with the running stack.
+		void* fiber_handle = nullptr;
+		bool converted = false;  // the thread's own fiber: we called ConvertThreadToFiber
+		struct { void* sptr; size_t ssze; } stack;  // reserved range of the fiber stack
+		static void __stdcall fiber_proc(void* that);
+#else
 		coro_context context;
 		coro_stack stack;
+#endif
 		fibers::TlsImage fls_data;
 		entry_t* entry;
 		void* arg;

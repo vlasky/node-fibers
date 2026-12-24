@@ -18,7 +18,13 @@
 //   pointer to it.
 #include "coroutine.h"
 #include <assert.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 #include <atomic>
 #include <mutex>
@@ -93,6 +99,9 @@ size_t Coroutine::released() {
 }
 
 bool Coroutine::finishing_releases_stack() {
+#if defined(_WIN32)
+	return false;  // SPIKE: no stack release on Windows
+#endif
 	return tl.fiber_pool.size() >= pool_size;
 }
 
@@ -102,6 +111,51 @@ void Coroutine::trampoline(void* that) {
 	}
 }
 
+#if defined(_WIN32)
+namespace {
+// The fiber that created a new fiber, while the new one measures its stack.
+thread_local void* tl_probe_return = NULL;
+}
+
+// First entry of a new fiber: measure its stack (the TEB's stack fields now describe it), go
+// back to the creator, and from the next switch on run the trampoline.
+void __stdcall Coroutine::fiber_proc(void* that) {
+	Coroutine* self = static_cast<Coroutine*>(that);
+	ULONG_PTR low = 0, high = 0;
+	GetCurrentThreadStackLimits(&low, &high);
+	self->stack.sptr = reinterpret_cast<void*>(low);
+	self->stack.ssze = high - low;
+	SwitchToFiber(tl_probe_return);
+	trampoline(that);
+}
+
+Coroutine::Coroutine() :
+	entry(NULL),
+	arg(NULL) {
+	stack.sptr = NULL;
+	stack.ssze = 0;
+	if (IsThreadAFiber()) {
+		fiber_handle = GetCurrentFiber();
+	} else {
+		fiber_handle = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+		converted = true;
+	}
+}
+
+Coroutine::Coroutine(entry_t& entry, void* arg) :
+	entry(entry),
+	arg(arg) {
+	stack.sptr = NULL;
+	stack.ssze = 0;
+}
+
+Coroutine::~Coroutine() {
+	if (fiber_handle != NULL && !converted) {
+		DeleteFiber(fiber_handle);
+	}
+}
+
+#else
 Coroutine::Coroutine() :
 	entry(NULL),
 	arg(NULL) {
@@ -121,6 +175,8 @@ Coroutine::~Coroutine() {
 	}
 	(void)coro_destroy(&context);
 }
+
+#endif
 
 Coroutine* Coroutine::create_fiber(entry_t* entry, void* arg) {
 	if (!tl.fiber_pool.empty()) {
@@ -155,12 +211,39 @@ Coroutine* Coroutine::create_fiber(entry_t* entry, void* arg) {
 // to start on a 2 MiB boundary gets a whole huge page: 2 MiB of memory for a fiber that needs a
 // few KiB. With the default stack size, 1 stack in 32 starts on such a boundary. The call fails
 // where the kernel has no huge pages, which is fine.
+#if !defined(_WIN32)
 static void no_huge_pages(coro_stack& stack) {
 #ifdef MADV_NOHUGEPAGE  // Linux only; macOS has no transparent huge pages
 	(void)madvise(stack.sptr, stack.ssze, MADV_NOHUGEPAGE);
 #endif
 }
+#endif
 
+#if defined(_WIN32)
+// SPIKE: the fiber's stack comes from CreateFiberEx (reserved, committed as it grows through
+// its guard page). Its range is measured from inside the fiber on a first switch.
+bool Coroutine::allocate_stack() {
+	(void)Coroutine::current();  // this thread is a fiber
+	fiber_handle = CreateFiberEx(0, stack_size * sizeof(void*), FIBER_FLAG_FLOAT_SWITCH,
+		reinterpret_cast<LPFIBER_START_ROUTINE>(&Coroutine::fiber_proc), this);
+	if (fiber_handle == NULL) {
+		return false;
+	}
+	tl_probe_return = GetCurrentFiber();
+	SwitchToFiber(fiber_handle);
+	tl_probe_return = NULL;
+	return stack.sptr != NULL;
+}
+
+void Coroutine::start_context() {}
+
+// SPIKE: stack pages are not released on Windows (finishing_releases_stack() is false).
+void Coroutine::release_stack() {}
+
+bool Coroutine::reacquire_stack() {
+	return false;
+}
+#else
 // A new stack, with a context that starts at trampoline().
 bool Coroutine::allocate_stack() {
 	if (!coro_stack_alloc(&stack, stack_size)) {
@@ -211,6 +294,8 @@ bool Coroutine::reacquire_stack() {
 	return true;
 }
 
+#endif
+
 void Coroutine::reset(entry_t* entry, void* arg) {
 	assert(entry != NULL);
 	this->entry = entry;
@@ -223,7 +308,11 @@ void Coroutine::transfer(Coroutine& next) {
 	fibers::SaveTls(&fls_data);
 	fibers::LoadTls(&next.fls_data);
 	tl.current = &next;
+#if defined(_WIN32)
+	SwitchToFiber(next.fiber_handle);
+#else
 	coro_transfer(&context, &next.context);
+#endif
 	tl.current = this;
 }
 
