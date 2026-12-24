@@ -157,7 +157,7 @@ jobs:
   prebuilds-windows:
     # One binary per ABI, built on a pinned image with the newest Node of that major in the table;
     # windows-every-node then loads that same binary with every node.exe in the table.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows')
     needs: [lint, test, test-windows, windows-versions]
     strategy:
       matrix:
@@ -204,7 +204,7 @@ jobs:
     # when downloaded and against node.exe's recorded SHA-256 every time (native/win-tls/
     # v<version>.json); the node.exe files of a major are cached together, keyed by those table
     # files, and a newer table restores the previous cache and downloads only what is new.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows')
     needs: [windows-versions, prebuilds-windows]
     strategy:
       fail-fast: false
@@ -296,7 +296,7 @@ jobs:
     # covers. As of 0.4.0: 24.4.1 (24.0.0-24.4.1), 24.12.0, 24.14.1, 24.17.0, 24.18.1, 24.19.0,
     # 24.21.0, 26.0.0, 26.2.0, 26.3.1, 26.8.2, 26.10.0, 26.11.1; each stands for the releases
     # between it and the previous one, which share its layout.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.windows-versions.outputs.cohorts != '[]'
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows') && needs.windows-versions.outputs.cohorts != '[]'
     needs: [windows-versions, prebuilds-windows]
     strategy:
       fail-fast: false
@@ -333,8 +333,8 @@ jobs:
     # The packed tarball, installed on a fresh runner: the install must use the prebuilt binary
     # (no build/ directory, so no compiler was needed), and the suite runs from the installed
     # package.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [windows-versions, prebuilds, prebuilds-windows]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows')
+    needs: [windows-versions, prebuilds-windows]
     strategy:
       fail-fast: false
       matrix:
