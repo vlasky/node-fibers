@@ -157,7 +157,7 @@ jobs:
     # One binary per ABI, built on a pinned image with the newest Node of that major in the table;
     # windows-prebuild-matrix then loads that same binary with every node.exe in the table.
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows'
-    needs: [lint, test-windows, windows-versions]
+    needs: [lint, test, test-windows, windows-versions]
     strategy:
       matrix:
         node: ${{ fromJSON(needs.windows-versions.outputs.latest) }}
