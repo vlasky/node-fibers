@@ -104,9 +104,6 @@ size_t Coroutine::released() {
 }
 
 bool Coroutine::finishing_releases_stack() {
-#if defined(_WIN32)
-	return false;  // SPIKE: no stack release on Windows
-#endif
 	return tl.fiber_pool.size() >= pool_size;
 }
 
@@ -244,11 +241,32 @@ bool Coroutine::allocate_stack() {
 
 void Coroutine::start_context() {}
 
-// SPIKE: stack pages are not released on Windows (finishing_releases_stack() is false).
-void Coroutine::release_stack() {}
+// SPIKE: a finished coroutine stays parked in finish() (a Windows fiber cannot be restarted
+// without a new fiber, which would move the stack). Release decommits everything below the
+// parked frames and puts a guard page under what is kept, as for a fresh thread stack. The
+// fiber's saved TEB StackLimit still names the old, deeper limit; finish() corrects it when the
+// coroutine is resumed (__chkstk trusts StackLimit and would skip probing the guard page).
+void Coroutine::release_stack() {
+	const uintptr_t kPage = 4096;
+	uintptr_t lo = reinterpret_cast<uintptr_t>(stack.sptr);
+	uintptr_t keep = (reinterpret_cast<uintptr_t>(parked_sp) - 32 * 1024) & ~(kPage - 1);
+	// The bottom pages of the reservation are never committed (stack overflow area).
+	if (keep <= lo + 4 * kPage) {
+		return;
+	}
+	if (!VirtualFree(reinterpret_cast<void*>(lo), keep - kPage - lo, MEM_DECOMMIT)) {
+		return;
+	}
+	if (VirtualAlloc(reinterpret_cast<void*>(keep - kPage), kPage, MEM_COMMIT,
+			PAGE_READWRITE | PAGE_GUARD) == NULL) {
+		return;
+	}
+	resume_limit = reinterpret_cast<void*>(keep);
+}
 
+// The stack grows back through its guard page; nothing to do until it runs.
 bool Coroutine::reacquire_stack() {
-	return false;
+	return true;
 }
 #else
 // A new stack, with a context that starts at trampoline().
@@ -350,7 +368,17 @@ void Coroutine::finish(Coroutine& next, bool release_stack) {
 			tl.fiber_pool.push_back(this);
 		}
 	}
+#if defined(_WIN32)
+	volatile char here = 0;
+	parked_sp = const_cast<char*>(&here);
+#endif
 	this->transfer(next);
+#if defined(_WIN32)
+	if (resume_limit != NULL) {
+		__writegsqword(0x10, reinterpret_cast<uintptr_t>(resume_limit));  // NT_TIB.StackLimit
+		resume_limit = NULL;
+	}
+#endif
 	// Reused with its stack: continues in trampoline(), which calls entry again. (After its pages
 	// were released it never comes back here: reacquire_stack() restarts it at trampoline().)
 }

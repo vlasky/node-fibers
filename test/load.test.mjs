@@ -122,7 +122,10 @@ describe("loading the package", () => {
 		observed.match(result.stdout, /freebsd-\w+ is not supported/);
 	});
 
-	test("a stripped node binary throws ERR_FIBER_UNSUPPORTED_NODE", async () => {
+	// SPIKE: Windows node.exe has no symbol table at all (thread-locals come from a PDB table).
+	test("a stripped node binary throws ERR_FIBER_UNSUPPORTED_NODE", {
+		skip: process.platform === "win32",
+	}, async () => {
 		const node = join(tmpDir(), "node");
 		copyFileSync(process.execPath, node);
 		if (process.platform === "darwin") {

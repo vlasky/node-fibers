@@ -344,6 +344,15 @@ export function runChild(
 		});
 
 		child.on("exit", (code, signal) => {
+			// SPIKE (Windows): V8's fatal error ends the process with STATUS_BREAKPOINT (int3).
+			if (
+				process.platform === "win32" &&
+				signal === null &&
+				code === 0x80000003
+			) {
+				signal = "SIGTRAP";
+				code = null;
+			}
 			clearTimeout(timer);
 			// Let the last stdout/stderr chunks arrive.
 			setImmediate(() => resolve({ code, signal, stdout, stderr, reports }));
