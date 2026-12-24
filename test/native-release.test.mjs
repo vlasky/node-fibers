@@ -48,9 +48,11 @@ describe("native: released stacks", () => {
 		assertCleanExit(result);
 		const [{ released, samples, nodes }] = result.reports;
 		assert.ok(released >= 1, "the starting fiber's stack was released");
-		// With V8's thread data discarded on release, the sampler lost the thread: ~2 samples.
+		// With V8's thread data discarded on release, the sampler lost the thread: ~2 samples. A
+		// working sampler takes ~240 in the 300 ms of busy fibers on an Apple Silicon Mac or on
+		// Linux, but only ~60 on GitHub's virtualised macOS runners, so the bound sits between.
 		observed.equal(
-			samples > 100,
+			samples > 20,
 			true,
 			`samples after the starting fiber's stack was released: ${samples} (${nodes} nodes)`,
 		);
