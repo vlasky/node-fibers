@@ -54,8 +54,9 @@ jobs:
       - run: Get-ChildItem dist | ForEach-Object { $_.LastWriteTime = Get-Date }
         shell: pwsh
       - name: Stack addresses
-        run: node -e "process.env.FIBERS_SPIKE_STACKS='1'" ; $env:FIBERS_SPIKE_STACKS='1'; node --expose-gc -e "const {Fiber}=require('./dist/index.cjs'); Promise.all([1,2,3].map(()=>Fiber.run(()=>1))).then(()=>{ const {Worker}=require('worker_threads'); new Worker('const {Fiber}=require(process.cwd()+\'/dist/index.cjs\'); Fiber.run(()=>1)', {eval:true}); })"
-        shell: pwsh
+        run: node scripts/win-stacks.cjs
+        env:
+          FIBERS_SPIKE_STACKS: "1"
       - name: Smoke
         run: node --expose-gc scripts/win-smoke.cjs
       - name: Test
