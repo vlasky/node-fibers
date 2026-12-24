@@ -200,9 +200,10 @@ jobs:
     # after another in one job: load it and run scripts/fiber-workout.cjs (suspend and resume,
     # interleaved fibers, GC and throw in a fiber, AsyncLocalStorage, stats, a stack-release
     # cycle). Every version runs; the summary lists each result, and any failure fails the job.
-    # node.exe comes from each release's zip, checked against its SHASUMS256.txt when downloaded
-    # and against the SHA-256 the table recorded (native/win-tls/v<version>.json) every time; the
-    # node.exe files of a major are cached together, keyed by those table files.
+    # node.exe comes from each release's zip, checked against the zip's SHA-256 the table recorded
+    # when downloaded and against node.exe's recorded SHA-256 every time (native/win-tls/
+    # v<version>.json); the node.exe files of a major are cached together, keyed by those table
+    # files, and a newer table restores the previous cache and downloads only what is new.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [windows-versions, prebuilds-windows]
     strategy:
@@ -230,6 +231,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/node-exe
           key: node-exe-win-x64-${{ matrix.major }}-${{ hashFiles(format('native/win-tls/v{0}.*.json', matrix.major)) }}
+          restore-keys: node-exe-win-x64-${{ matrix.major }}-
       - name: Every node.exe of Node ${{ matrix.major }} in the table
         shell: bash
         env:
@@ -244,14 +246,20 @@ jobs:
             v="$(basename "$json" .json)"
             v="${v#v}"
             sha="$(sed -n 's/.*"exeSha256": "\([0-9a-f]\{64\}\)".*/\1/p' "$json")"
+            zipsha="$(sed -n 's/.*"zipSha256": "\([0-9a-f]\{64\}\)".*/\1/p' "$json")"
             exe="$cache/$v/node.exe"
             start=$SECONDS
             result=ok
+            # A cached node.exe that does not match the table is downloaded again.
+            if [ -f "$exe" ] && ! echo "$sha  $exe" | sha256sum -c - > /dev/null 2>&1; then
+              rm -rf "${cache:?}/$v"
+            fi
             if [ ! -f "$exe" ]; then
               zip="node-v$v-win-x64.zip"
+              # The zip's SHA-256 as the table recorded it (checked against the signed
+              # SHASUMS256.txt when the layout was generated).
               if ! { curl -sSfLo "$RUNNER_TEMP/$zip" "https://nodejs.org/dist/v$v/$zip" &&
-                     curl -sSfLo "$RUNNER_TEMP/SHASUMS256.txt" "https://nodejs.org/dist/v$v/SHASUMS256.txt" &&
-                     (cd "$RUNNER_TEMP" && grep " $zip\$" SHASUMS256.txt | sha256sum -c - > /dev/null) &&
+                     echo "$zipsha  $RUNNER_TEMP/$zip" | sha256sum -c - > /dev/null &&
                      7z e -y -bd -o"$cache/$v" "$RUNNER_TEMP/$zip" "node-v$v-win-x64/node.exe" > /dev/null; }; then
                 result="download failed"
               fi
