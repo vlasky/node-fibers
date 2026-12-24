@@ -116,7 +116,8 @@ class Coroutine {
 
 		/**
 		 * Whether the coroutine that finishes next releases its stack's pages (the pool of
-		 * finished coroutines that keep their pages is full). Its stack keeps its address.
+		 * finished coroutines that keep their pages is full). Its stack keeps its address (Windows:
+		 * the stack is freed, and the coroutine gets a new one when reused).
 		 */
 		static bool finishing_releases_stack();
 

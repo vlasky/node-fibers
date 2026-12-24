@@ -303,7 +303,8 @@ void RunFiber(void* data) {
 
 	// Beyond the pool size the coroutine releases its stack's pages (coroutine.cc). V8's data for
 	// this thread stays: the stack keeps its address, so the stack limit V8 stored for the thread
-	// id still fits it when the coroutine is reused.
+	// id still fits it when the coroutine is reused. (Windows: the stack is freed and the reused
+	// coroutine gets a new one; SetFiberStackLimit above replaces the stored limit before any JS.)
 	coroutine->finish(*entry, Coroutine::finishing_releases_stack());
 }
 

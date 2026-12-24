@@ -8,7 +8,7 @@
     'conditions': [
       ['not ((OS == "linux" and target_arch == "x64") or (OS == "mac" and target_arch == "arm64") or (OS == "win" and target_arch == "x64"))',
         {'type': 'none', 'sources': []}],
-      # Windows x64 (SPIKE): Windows fibers (CreateFiberEx / SwitchToFiber) instead of libcoro.
+      # Windows x64: Windows fibers (CreateFiberEx / SwitchToFiber) instead of libcoro.
       ['OS == "win"', {
         'sources!': ['native/libcoro/coro.c'],
         'defines!': ['CORO_ASM', 'CORO_GUARDPAGES=16'],
@@ -16,10 +16,17 @@
         'msvs_settings': {
           'VCCLCompilerTool': {
             'AdditionalOptions': ['/std:c++20', '/W3'],
+            # Node's common.gypi passes its own PGO profile to addons when node was built with
+            # one (enable_pgo_use, e.g. Node 24.24.0): a clang flag that cl ignores, unquoted, so
+            # a build directory with spaces in its path splits it into source file names.
+            'AdditionalOptions!': ['-fprofile-use=$(SolutionDir)node.profdata'],
+          },
+          'VCLinkerTool': {
+            'AdditionalOptions!': ['-fprofile-use=$(SolutionDir)node.profdata'],
           },
         },
       }],
-      # macOS arm64 (spike): 16 KiB pages, so 4 guard pages keep the 64 KiB guard region.
+      # macOS arm64: 16 KiB pages, so 4 guard pages keep the 64 KiB guard region.
       ['OS == "mac" and target_arch == "arm64"', {
         'defines!': ['CORO_GUARDPAGES=16'],
         'defines': ['CORO_GUARDPAGES=4'],
