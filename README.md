@@ -337,9 +337,9 @@ Errors for invalid arguments (`TypeError`, `RangeError`) have no code.
   and `require(esm)` is tested with many fibers at once. While one fiber is suspended inside
   `Error.prepareStackTrace`, other fibers get the default stack format.
 - **Very large worker stacks.** In a worker created with `resourceLimits.stackSizeMb` above 4096
-  (macOS) or 65536 (Linux), recursion deeper than that after a fiber has run in the worker aborts
-  the process (`Check failed: IsOnCentralStack()`) on Node 26, instead of throwing a
-  `RangeError`. Node 24 is not affected.
+  (macOS) or 65536 (Linux), a garbage collection or a throw deeper than that, after a fiber has
+  run in the worker, aborts the process (`Check failed: IsOnCentralStack()`) instead of throwing a
+  `RangeError`.
 - **macOS: thread-local sizes.** Mach-O symbols carry no sizes, so on macOS the addon can't
   notice that a new V8 widened one of the thread-locals it swaps (Linux refuses to load then).
   This is one more reason to test a Node.js upgrade (see below).

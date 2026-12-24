@@ -131,4 +131,11 @@ jobs:
           find prebuilds -name fibers.node | sort
           node scripts/check-prebuilds.mjs --release
       - run: npm --version
-      - run: npm stage publish --provenance --access public --loglevel verbose
+      - name: Stage on npm (prereleases under the next tag, not latest)
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          case "$version" in
+            *-*) tag=next ;;
+            *) tag=latest ;;
+          esac
+          npm stage publish --provenance --access public --tag "$tag" --loglevel verbose

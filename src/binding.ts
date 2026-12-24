@@ -51,14 +51,20 @@ if (loadedFrom !== undefined) {
 	);
 }
 
+// glibc only on Linux (not musl, e.g. Alpine): the prebuilt binaries and the thread-local layout
+// assume it.
+const musl =
+	process.platform === "linux" &&
+	!(process.report.getReport() as { header?: { glibcVersionRuntime?: string } })
+		.header?.glibcVersionRuntime;
 const supported =
-	(process.platform === "linux" && process.arch === "x64") ||
+	(process.platform === "linux" && process.arch === "x64" && !musl) ||
 	(process.platform === "darwin" && process.arch === "arm64");
 
 if (!supported) {
 	throw codedError(
 		new Error(
-			`fibers supports x64 Linux and arm64 macOS only (this is ${process.platform}-${process.arch})`,
+			`fibers supports x64 Linux (glibc) and arm64 macOS only (this is ${process.platform}-${process.arch}${musl ? " with musl" : ""})`,
 		),
 		"ERR_FIBER_UNSUPPORTED_PLATFORM",
 	);
@@ -90,8 +96,9 @@ if (!existsSync(prebuilt) && !existsSync(built)) {
 			`fibers has no native binary for ${process.platform}-${process.arch}, Node ` +
 				`${process.version} (ABI ${process.versions.modules}): there is no prebuilt one for ` +
 				"this Node version, and none was built (the install script failed, was skipped, or " +
-				"ran under another Node version). Build it with npm rebuild @vlasky/fibers (pnpm: " +
-				"pnpm approve-builds, then pnpm rebuild; Yarn: dependenciesMeta built: true). It " +
+				"ran under another Node version). Build it with npm rebuild @vlasky/fibers (Meteor: " +
+				"meteor npm rebuild @vlasky/fibers; pnpm: pnpm approve-builds, then pnpm rebuild; " +
+				"Yarn: dependenciesMeta built: true). It " +
 				"needs a C++ toolchain: on macOS xcode-select --install, on Linux g++, make, python3.",
 		),
 		"ERR_FIBER_NOT_BUILT",

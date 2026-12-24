@@ -115,18 +115,19 @@ function macosMinimum(binary) {
 		const cmd = data.readUInt32LE(offset);
 		const cmdsize = data.readUInt32LE(offset + 4);
 
+		if (cmdsize < 8 || offset + cmdsize > data.length) {
+			return { error: "malformed load command" };
+		}
+
 		if (
 			cmd === LC_BUILD_VERSION &&
+			cmdsize >= 24 &&
 			data.readUInt32LE(offset + 8) === PLATFORM_MACOS
 		) {
 			const minos = data.readUInt32LE(offset + 12);
 			return {
 				version: `${minos >>> 16}.${(minos >>> 8) & 0xff}.${minos & 0xff}`,
 			};
-		}
-
-		if (cmdsize < 8) {
-			break;
 		}
 
 		offset += cmdsize;

@@ -11,7 +11,12 @@ import path from "node:path";
 
 const root = path.join(import.meta.dirname, "..");
 const supported = ["linux-x64", "darwin-arm64"];
-const target = `${process.platform}-${process.arch}`;
+// glibc only on Linux: the prebuilt binaries and the thread-local layout assume it (musl, e.g.
+// Alpine, is not supported).
+const musl =
+	process.platform === "linux" &&
+	!process.report.getReport().header.glibcVersionRuntime;
+const target = `${process.platform}-${process.arch}${musl ? "-musl" : ""}`;
 
 if (!supported.includes(target)) {
 	console.log(
@@ -36,19 +41,33 @@ console.log(
 	`fibers: no prebuilt binary for ${target}, Node ${process.version} (ABI ${process.versions.modules}); building from source`,
 );
 
+// node-gyp: the one npm passes, else one on PATH (Yarn puts its own there), else npx's.
 const gyp = process.env.npm_config_node_gyp;
+const gypOnPath =
+	!gyp &&
+	spawnSync("node-gyp", ["--version"], { stdio: "ignore" }).status === 0;
 const result = gyp
 	? spawnSync(process.execPath, [gyp, "rebuild"], {
 			cwd: root,
 			stdio: "inherit",
 		})
-	: spawnSync("npx", ["node-gyp", "rebuild"], {
-			cwd: root,
-			stdio: "inherit",
-			shell: process.platform === "win32",
-		});
+	: gypOnPath
+		? spawnSync("node-gyp", ["rebuild"], { cwd: root, stdio: "inherit" })
+		: spawnSync("npx", ["--yes", "node-gyp", "rebuild"], {
+				cwd: root,
+				stdio: "inherit",
+			});
 
-if (result.status !== 0 && process.platform === "darwin") {
+if (result.error) {
+	console.error(`fibers: could not start node-gyp: ${result.error.message}`);
+}
+
+// An explicit rebuild (npm rebuild @vlasky/fibers) must report a failed build.
+if (
+	result.status !== 0 &&
+	process.platform === "darwin" &&
+	process.env.npm_command !== "rebuild"
+) {
 	// Many apps run fibers only in production on Linux, and their developers' Macs need not have
 	// Xcode's command line tools: let the install succeed. Importing the package here then throws
 	// ERR_FIBER_NOT_BUILT, which says how to build it.
@@ -61,7 +80,7 @@ if (result.status !== 0 && process.platform === "darwin") {
 		`fibers: building from source failed (${why}). The install continues, but importing the ` +
 			"package on this Mac throws ERR_FIBER_NOT_BUILT until it is built. If Xcode's command " +
 			"line tools are missing, install them (xcode-select --install), then run npm rebuild " +
-			"@vlasky/fibers.",
+			"@vlasky/fibers (meteor npm rebuild @vlasky/fibers in a Meteor app).",
 	);
 	process.exit(0);
 }
