@@ -445,7 +445,10 @@ starts `test/fixture-<subject>.mjs`, which sends its results back with `report()
 that every API heading has a test.
 
 CI (GitHub Actions, `.github/workflows/ci.yml`) runs the suite on Node 24 and 26 on x64 Linux and
-arm64 macOS for every push and pull request, and the stress pass on `v*` tags. It builds the
+arm64 macOS for every push and pull request, and the stress pass on `v*` tags. GitHub's hosted
+macOS runners are often unavailable, so on branches and pull requests their result does not fail
+the run, and on `v*` tags the macOS jobs run on a maintainer's self-hosted Mac (label
+`fibers-release`), which pull requests never reach. It builds the
 prebuilt binaries on Ubuntu 22.04 and macOS, and `scripts/check-prebuilds.mjs` fails the run if
 they need a newer glibc, libstdc++ or macOS than [Requirements](#requirements) names. Pushing a
 `v*` tag that matches `package.json`'s version stages the release on npm through trusted

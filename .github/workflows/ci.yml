@@ -2,6 +2,12 @@ name: CI
 
 # Every push and pull request: lint, then the suite on Node 24 and 26, on x64 Linux and arm64 macOS.
 # v* tags also: the stress pass, the prebuilt binaries, and the npm release.
+#
+# macOS runners: GitHub's hosted macOS arm64 runners are often unavailable, so
+# - on branches and pull requests the macOS jobs run on GitHub's runners but do not fail the run
+#   (continue-on-error); Linux decides;
+# - on v* tags they run on the maintainer's self-hosted Mac (labels self-hosted + fibers-release),
+#   which only tags pushed by maintainers can reach: pull requests never run on it.
 
 on:
   push:
@@ -32,9 +38,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15]
+        os: [linux, macos]
         node: [24, 26]
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ matrix.os == 'linux' && fromJSON('["ubuntu-22.04"]')
+      || startsWith(github.ref, 'refs/tags/v') && fromJSON('["self-hosted","fibers-release"]')
+      || fromJSON('["macos-15"]') }}
+    continue-on-error: ${{ matrix.os == 'macos' && !startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -55,11 +65,13 @@ jobs:
     needs: [lint, test]
     strategy:
       matrix:
-        # ubuntu-22.04: glibc 2.35, but check-prebuilds.mjs verifies that the binaries need no
-        # symbol newer than glibc 2.34 (README: Requirements).
-        os: [ubuntu-22.04, macos-15]
+        # Linux on ubuntu-22.04: glibc 2.35, but check-prebuilds.mjs verifies that the binaries
+        # need no symbol newer than glibc 2.34 (README: Requirements). macOS on the self-hosted Mac.
+        os: [linux, macos]
         node: [24, 26]
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ matrix.os == 'linux' && fromJSON('["ubuntu-22.04"]')
+      || fromJSON('["self-hosted","fibers-release"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
