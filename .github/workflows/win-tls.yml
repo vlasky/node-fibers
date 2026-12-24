@@ -106,7 +106,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends "$LLVM_PACKAGE" unzip
+          sudo apt-get install -y -q --no-install-recommends "$LLVM_PACKAGE" unzip libarchive-tools
           pdbutil="/usr/lib/${LLVM_PACKAGE}/bin/llvm-pdbutil"
           version="$("$pdbutil" --version)"
           echo "$version"
@@ -116,7 +116,7 @@ jobs:
         env:
           JOB: ${{ matrix.job }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           read -r mode versions <<< "$JOB"
           mkdir -p out
           failed=0

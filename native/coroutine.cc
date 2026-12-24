@@ -16,6 +16,11 @@
 //   stack limit that StackGuard stored, PerIsolateThreadData) stays valid and is never
 //   discarded: DiscardThreadSpecificMetadata would leave V8's CpuSampler with a dangling
 //   pointer to it.
+// - Windows: each coroutine is a Windows fiber (CreateFiberEx / SwitchToFiber) instead of a
+//   libcoro context, so the TEB's stack bounds always describe the running stack. The thread
+//   becomes a fiber at its first Fiber.run (and goes back at shutdown). Releasing a finished
+//   coroutine's stack deletes its fiber (stack and fiber-local storage); reused, it gets a new
+//   fiber whose stack is elsewhere, and keeps its V8 thread id (reacquire_stack).
 #include "coroutine.h"
 #include <assert.h>
 #if defined(_WIN32)
@@ -26,13 +31,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <intrin.h>
-#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #else
 #include <sys/mman.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -60,6 +65,121 @@ thread_local size_t Coroutine::pool_size = 120;
 /**
  * Coroutine class definition
  */
+#if defined(_WIN32)
+namespace {
+// GetCurrentThreadStackLimits (Windows 8+): the running fiber's stack reservation, also inside a
+// fiber. Looked up at run time: node-gyp builds against older Windows headers.
+using GetStackLimits = void(WINAPI*)(PULONG_PTR low, PULONG_PTR high);
+GetStackLimits get_stack_limits = NULL;
+
+// Fault injection for the tests (FIBERS_TEST_FAIL, Windows only): "convert" makes converting a
+// thread to a fiber fail, "create:N" the N-th CreateFiberEx of the process (1-based).
+bool fail_convert = false;
+long fail_create_at = 0;
+std::atomic<long> creates{0};
+
+// The commit of a new fiber stack (the rest is reserved and committed as the stack grows),
+// instead of node.exe's header default.
+constexpr SIZE_T kStackCommit = 16 * 1024;
+constexpr size_t kMiB = 1024 * 1024;
+// What V8 adds below the central stack size (kStackLimitSlackForDeoptimizationInBytes and other
+// slack, a few KiB in V8 13.6 and 14.6), with room to spare.
+constexpr size_t kCentralStackSlack = kMiB;
+
+// This JS thread's central stack size (central_stack_size()), set with the root.
+thread_local size_t tl_central_stack_size = 0;
+
+// The most a fiber stack's reservation can span: Windows rounds the requested size up to its
+// allocation granularity.
+size_t fiber_span_limit() {
+	return (stack_size * sizeof(void*) + kMiB - 1) / kMiB * kMiB + kMiB;
+}
+
+// A stack whose start (top) is this high or higher can be one of V8's central stacks.
+bool high_enough(void* top) {
+	return reinterpret_cast<uintptr_t>(top) > tl_central_stack_size + kCentralStackSlack;
+}
+}  // namespace
+
+std::string Coroutine::init(v8::Isolate* isolate) {
+	static std::once_flag once;
+	std::call_once(once, [] {
+		get_stack_limits = reinterpret_cast<GetStackLimits>(reinterpret_cast<void*>(
+			GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetCurrentThreadStackLimits")));
+		const char* fail = getenv("FIBERS_TEST_FAIL");
+		if (fail != NULL) {
+			fail_convert = strcmp(fail, "convert") == 0;
+			if (strncmp(fail, "create:", 7) == 0) fail_create_at = atol(fail + 7);
+		}
+	});
+	if (get_stack_limits == NULL) {
+		return "GetCurrentThreadStackLimits is missing (Windows 8 or later is needed)";
+	}
+	// Another component converted this thread to a fiber: fibers would share the thread's fiber
+	// with it and could not convert it back at shutdown. Not supported.
+	if (tl.current == NULL && IsThreadAFiber()) {
+		return "this thread is already a Windows fiber (converted by the embedder or another addon)";
+	}
+	return fibers::InitTls(isolate);
+}
+
+// Ends every coroutine of this JS thread (all finished: Teardown in fibers.cc ended the suspended
+// ones), then the root: the thread is converted back if fibers converted it. Runs on the root.
+void Coroutine::shutdown() {
+	for (Coroutine* coro : tl.all) {
+		delete coro;
+	}
+	tl.all.clear();
+	tl.fiber_pool.clear();
+	tl.released.clear();
+	tl.release_me = NULL;
+	Coroutine* root = tl.current;
+	if (root != NULL && root->fiber_handle == GetCurrentFiber()) {
+		if (root->converted) {
+			(void)ConvertFiberToThread();
+		}
+		delete root;
+		tl.current = NULL;
+		tl_central_stack_size = 0;
+	}
+}
+
+// The thread's own fiber, converted here; NULL if that fails or the thread is already a fiber.
+// Also sets this JS thread's central stack size, which must fit below the thread's stack.
+Coroutine* Coroutine::make_root() {
+	if (IsThreadAFiber() || fail_convert) {
+		return NULL;
+	}
+	void* handle = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+	if (handle == NULL) {
+		return NULL;
+	}
+	Coroutine* root = new Coroutine;
+	root->fiber_handle = handle;
+	root->converted = true;
+	ULONG_PTR low = 0, high = 0;
+	get_stack_limits(&low, &high);
+	root->stack.sptr = reinterpret_cast<void*>(low);
+	root->stack.ssze = high - low;
+	tl_central_stack_size = std::max(root->stack.ssze, fiber_span_limit()) + kMiB;
+	if (!high_enough(root->top())) {
+		(void)ConvertFiberToThread();
+		delete root;
+		tl_central_stack_size = 0;
+		return NULL;
+	}
+	return root;
+}
+
+size_t Coroutine::central_stack_size() {
+	return tl_central_stack_size;
+}
+
+Coroutine& Coroutine::current() {
+	assert(tl.current != NULL);  // create_fiber() made the root
+	return *tl.current;
+}
+#else
 std::string Coroutine::init(v8::Isolate* isolate) {
 	return fibers::InitTls(isolate);
 }
@@ -74,12 +194,17 @@ void Coroutine::shutdown() {
 	tl.release_me = NULL;
 }
 
+size_t Coroutine::central_stack_size() {
+	return 0;
+}
+
 Coroutine& Coroutine::current() {
 	if (!tl.current) {
 		tl.current = new Coroutine;
 	}
 	return *tl.current;
 }
+#endif
 
 bool Coroutine::set_stack_size(unsigned int size) {
 	if (any_created.load()) {
@@ -121,14 +246,12 @@ namespace {
 thread_local void* tl_probe_return = NULL;
 }
 
-// First entry of a new fiber: measure its stack (the TEB's stack fields now describe it), go
-// back to the creator, and from the next switch on run the trampoline.
+// First entry of a new fiber: measure its stack, go back to the creator, and from the next switch
+// on run the trampoline.
 void __stdcall Coroutine::fiber_proc(void* that) {
 	Coroutine* self = static_cast<Coroutine*>(that);
-	// TEB: NT_TIB.StackBase (+0x08) and DeallocationStack (+0x1478), what
-	// GetCurrentThreadStackLimits returns (Windows 8+; node-gyp targets Windows 7 headers).
-	uintptr_t high = __readgsqword(0x08);
-	uintptr_t low = __readgsqword(0x1478);
+	ULONG_PTR low = 0, high = 0;
+	get_stack_limits(&low, &high);
 	self->stack.sptr = reinterpret_cast<void*>(low);
 	self->stack.ssze = high - low;
 	SwitchToFiber(tl_probe_return);
@@ -140,12 +263,6 @@ Coroutine::Coroutine() :
 	arg(NULL) {
 	stack.sptr = NULL;
 	stack.ssze = 0;
-	if (IsThreadAFiber()) {
-		fiber_handle = GetCurrentFiber();
-	} else {
-		fiber_handle = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
-		converted = true;
-	}
 }
 
 Coroutine::Coroutine(entry_t& entry, void* arg) :
@@ -155,8 +272,9 @@ Coroutine::Coroutine(entry_t& entry, void* arg) :
 	stack.ssze = 0;
 }
 
+// Never the running fiber: DeleteFiber on it would end the thread.
 Coroutine::~Coroutine() {
-	if (fiber_handle != NULL && !converted) {
+	if (fiber_handle != NULL && !converted && fiber_handle != GetCurrentFiber()) {
 		DeleteFiber(fiber_handle);
 	}
 }
@@ -202,6 +320,14 @@ Coroutine* Coroutine::create_fiber(entry_t* entry, void* arg) {
 		return fiber;
 	}
 	any_created.store(true);
+#if defined(_WIN32)
+	if (tl.current == NULL) {
+		tl.current = make_root();
+		if (tl.current == NULL) {
+			return NULL;
+		}
+	}
+#endif
 	Coroutine* coro = new Coroutine(*entry, arg);
 	if (!coro->allocate_stack()) {
 		delete coro;
@@ -226,11 +352,16 @@ static void no_huge_pages(coro_stack& stack) {
 #endif
 
 #if defined(_WIN32)
-// SPIKE: the fiber's stack comes from CreateFiberEx (reserved, committed as it grows through
-// its guard page). Its range is measured from inside the fiber on a first switch.
+// A new Windows fiber: its stack is reserved, kStackCommit of it committed, and the rest committed
+// as it grows through its guard page. Its range is measured from inside the fiber on a first
+// switch. Fails if Windows can't create it, or if it lies too low in the address space for V8's
+// central-stack check (high_enough).
 bool Coroutine::allocate_stack() {
-	(void)Coroutine::current();  // this thread is a fiber
-	fiber_handle = CreateFiberEx(0, stack_size * sizeof(void*), FIBER_FLAG_FLOAT_SWITCH,
+	long n = ++creates;
+	if (fail_create_at != 0 && n == fail_create_at) {
+		return false;
+	}
+	fiber_handle = CreateFiberEx(kStackCommit, stack_size * sizeof(void*), FIBER_FLAG_FLOAT_SWITCH,
 		reinterpret_cast<LPFIBER_START_ROUTINE>(&Coroutine::fiber_proc), this);
 	if (fiber_handle == NULL) {
 		return false;
@@ -238,36 +369,40 @@ bool Coroutine::allocate_stack() {
 	tl_probe_return = GetCurrentFiber();
 	SwitchToFiber(fiber_handle);
 	tl_probe_return = NULL;
-	return stack.sptr != NULL;
+	if (stack.sptr == NULL || stack.ssze > fiber_span_limit() || !high_enough(top())) {
+		DeleteFiber(fiber_handle);
+		fiber_handle = NULL;
+		stack.sptr = NULL;
+		stack.ssze = 0;
+		return false;
+	}
+	return true;
 }
 
 void Coroutine::start_context() {}
 
-// SPIKE: a finished coroutine stays parked in finish() (a Windows fiber cannot be restarted
-// without a new fiber, which would move the stack). Release decommits everything below the
-// parked frames and puts a guard page under what is kept, as for a fresh thread stack. The
-// fiber's saved TEB StackLimit still names the old, deeper limit; finish() corrects it when the
-// coroutine is resumed (__chkstk trusts StackLimit and would skip probing the guard page).
+// Frees the fiber of a finished coroutine (not the running one: it parked itself in finish()) and
+// with it its stack and its fiber-local storage. The coroutine keeps its V8 thread id; reused, it
+// gets a new fiber and stack (reacquire_stack).
 void Coroutine::release_stack() {
-	const uintptr_t kPage = 4096;
-	uintptr_t lo = reinterpret_cast<uintptr_t>(stack.sptr);
-	uintptr_t keep = (reinterpret_cast<uintptr_t>(parked_sp) - 32 * 1024) & ~(kPage - 1);
-	// The bottom pages of the reservation are never committed (stack overflow area).
-	if (keep <= lo + 4 * kPage) {
-		return;
-	}
-	if (!VirtualFree(reinterpret_cast<void*>(lo), keep - kPage - lo, MEM_DECOMMIT)) {
-		return;
-	}
-	if (VirtualAlloc(reinterpret_cast<void*>(keep - kPage), kPage, MEM_COMMIT,
-			PAGE_READWRITE | PAGE_GUARD) == NULL) {
-		return;
-	}
-	resume_limit = reinterpret_cast<void*>(keep);
+	assert(fiber_handle != GetCurrentFiber());
+	DeleteFiber(fiber_handle);
+	fiber_handle = NULL;
+	stack.sptr = NULL;
+	stack.ssze = 0;
 }
 
-// The stack grows back through its guard page; nothing to do until it runs.
+// A new fiber for a released coroutine. Its stack is elsewhere, so V8's cached stack start in the
+// coroutine's saved thread-locals moves to the new top. V8's other state for the thread id (the
+// stack limit StackGuard stored when the coroutine's last Locker ended) is replaced by RunFiber's
+// SetFiberStackLimit before any stack check: Locker (ThreadManager::RestoreThread -> InitThread)
+// and Isolate::Enter compare no stack position with it (V8 13.6 and 14.6, v8threads.cc,
+// stack-guard.cc, isolate.cc). Fails (stays released) if no fiber can be created.
 bool Coroutine::reacquire_stack() {
+	if (!allocate_stack()) {
+		return false;
+	}
+	fibers::SetTlsStackStart(&fls_data, top());
 	return true;
 }
 #else
@@ -370,17 +505,7 @@ void Coroutine::finish(Coroutine& next, bool release_stack) {
 			tl.fiber_pool.push_back(this);
 		}
 	}
-#if defined(_WIN32)
-	volatile char here = 0;
-	parked_sp = const_cast<char*>(&here);
-#endif
 	this->transfer(next);
-#if defined(_WIN32)
-	if (resume_limit != NULL) {
-		__writegsqword(0x10, reinterpret_cast<uintptr_t>(resume_limit));  // NT_TIB.StackLimit
-		resume_limit = NULL;
-	}
-#endif
 	// Reused with its stack: continues in trampoline(), which calls entry again. (After its pages
 	// were released it never comes back here: reacquire_stack() restarts it at trampoline().)
 }

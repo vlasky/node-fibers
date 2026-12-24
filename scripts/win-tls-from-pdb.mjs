@@ -11,7 +11,7 @@
 //
 // Downloads (each verified against the release's SHASUMS256.txt before it is opened):
 // node-<version>-win-x64.zip (its node.exe is what the zip, the 7z, the MSI and most installers
-// ship), win-x64/node_pdb.zip, and the standalone win-x64/node.exe, whose build identity is
+// ship), win-x64/node_pdb.zip (or node_pdb.7z, see below), and the standalone win-x64/node.exe, whose build identity is
 // recorded too: for v26.15.0 it is a different build without a published PDB
 // (nodejs/build#4591), which the table then refuses by GUID.
 //
@@ -19,7 +19,7 @@
 // thread-local whose size can't be resolved from the PDB's type records, overlapping or
 // conflicting records, or bytes of the TLS template that no record names and that are not
 // explained by the rules below stop it with an error. Runs on Linux, macOS and Windows; needs
-// llvm-pdbutil and, for downloads, unzip (tar on Windows).
+// llvm-pdbutil and, for downloads, unzip and bsdtar (tar on Windows and macOS).
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -70,10 +70,11 @@ if ((exeArg === undefined) !== (pdbArg === undefined)) {
 //
 // - Module libcmt!tlssup: the CRT's _tls_start / _tls_end markers (tlssup.c), one byte each, at
 //   the template's start and end. Never read or written.
-// - A 1-byte region of the module that owns the preceding named thread-local, with nothing of
-//   another module in between: the initialisation guard clang emits for a thread-local with a
-//   dynamic initialiser. Named "guard variable for <that variable>", as Itanium demangling names
-//   it on Linux.
+// - A 1-byte or 4-byte region of the module that owns the preceding named thread-local, with
+//   nothing of another module in between: the initialisation guard clang emits for a
+//   thread-local with a dynamic initialiser (1 byte; 4 bytes, an MS ABI int guard, where the
+//   module was not built with LTO, e.g. LIEF in v26.0.0 and v26.1.0). Named "guard variable for
+//   <that variable>", as Itanium demangling names it on Linux.
 // - Alignment padding inside one contribution: a gap between two named variables shorter than
 //   the alignment the second can have (the largest power of two up to 16 dividing its offset, and
 //   no more than its size). No entry.
@@ -136,16 +137,21 @@ async function download(url, file) {
 	});
 }
 
-function unzip(zip, member, dir) {
+// .zip: unzip (GNU tar can't read it); .7z: bsdtar (libarchive). On Windows and macOS, tar is
+// bsdtar.
+function extract(archive, member, dir) {
+	const tar = process.platform === "linux" ? "bsdtar" : "tar";
 	const r =
-		process.platform === "win32"
-			? spawnSync("tar", ["-xf", zip, "-C", dir, member], { stdio: "inherit" })
-			: spawnSync("unzip", ["-q", "-o", zip, member, "-d", dir], {
+		archive.endsWith(".zip") && process.platform !== "win32"
+			? spawnSync("unzip", ["-q", "-o", archive, member, "-d", dir], {
+					stdio: "inherit",
+				})
+			: spawnSync(tar, ["-xf", archive, "-C", dir, member], {
 					stdio: "inherit",
 				});
-	if (r.status !== 0) fail(`extracting ${member} from ${zip} failed`);
+	if (r.status !== 0) fail(`extracting ${member} from ${archive} failed`);
 	const file = path.join(dir, member);
-	if (!fs.existsSync(file)) fail(`${member} not found in ${zip}`);
+	if (!fs.existsSync(file)) fail(`${member} not found in ${archive}`);
 	return file;
 }
 
@@ -176,28 +182,45 @@ if (exePath === undefined) {
 			.filter(Boolean)
 			.map((m) => [m[2], m[1]]),
 	);
-	const fetchVerified = async (name) => {
+	// Returns { file, sha256 } if the download matches SHASUMS256.txt, else { error }.
+	const fetchChecked = async (name) => {
 		const want = shasums.get(name);
 		if (!want) fail(`${name} is not listed in ${version}'s SHASUMS256.txt`);
 		const file = path.join(tmp, name.replaceAll("/", "_"));
 		await download(`${base}/${name}`, file);
 		const got = await sha256File(file);
 		if (got !== want) {
-			fail(`${name}: SHA-256 ${got}, SHASUMS256.txt says ${want}`);
+			fs.rmSync(file);
+			return { error: `${name}: SHA-256 ${got}, SHASUMS256.txt says ${want}` };
 		}
 		return { file, sha256: got };
 	};
+	const fetchVerified = async (name) => {
+		const r = await fetchChecked(name);
+		if (r.error) fail(r.error);
+		return r;
+	};
 	const zipName = `node-${version}-win-x64.zip`;
 	const zip = await fetchVerified(zipName);
-	const pdbZip = await fetchVerified("win-x64/node_pdb.zip");
-	const exe1 = await fetchVerified("win-x64/node.exe");
-	exePath = unzip(zip.file, `node-${version}-win-x64/node.exe`, tmp);
+	exePath = extract(zip.file, `node-${version}-win-x64/node.exe`, tmp);
 	fs.rmSync(zip.file);
-	pdbPath = unzip(pdbZip.file, "node.pdb", tmp);
-	fs.rmSync(pdbZip.file);
+	// The PDB from node_pdb.zip, or from node_pdb.7z when the zip does not match SHASUMS256.txt:
+	// for v26.15.0 the listed zip checksum is that of a rebuild whose PDB was never published
+	// (nodejs/build#4591), while the 7z is the published one.
+	let pdbArchive = "win-x64/node_pdb.zip";
+	let pdb = await fetchChecked(pdbArchive);
+	if (pdb.error) {
+		console.log(`${pdb.error}; trying win-x64/node_pdb.7z`);
+		pdbArchive = "win-x64/node_pdb.7z";
+		pdb = await fetchVerified(pdbArchive);
+	}
+	pdbPath = extract(pdb.file, "node.pdb", tmp);
+	fs.rmSync(pdb.file);
+	const exe1 = await fetchVerified("win-x64/node.exe");
 	source.zip = zipName;
 	source.zipSha256 = zip.sha256;
-	source.pdbZipSha256 = pdbZip.sha256;
+	source.pdbArchive = pdbArchive.slice("win-x64/".length);
+	source.pdbArchiveSha256 = pdb.sha256;
 	const sa = codeView(parsePe(fs.readFileSync(exe1.file)));
 	if (!sa) fail("win-x64/node.exe has no CodeView record");
 	standalone = { sha256: exe1.sha256, guid: sa.guid, age: sa.age };
@@ -689,7 +712,7 @@ for (const c of contribs) {
 		if (c.mod.key === "libcmt!tlssup") {
 			entry("libcmt!tlssup::(unnamed)", "marker");
 		} else if (
-			size === 1 &&
+			(size === 1 || size === 4) &&
 			g.next === null &&
 			prev &&
 			prev.module === c.mod.key &&

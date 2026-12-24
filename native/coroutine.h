@@ -17,14 +17,14 @@ class Coroutine {
 
 	private:
 #if defined(_WIN32)
-		// SPIKE: a Windows fiber (CreateFiberEx), which keeps the TEB's stack fields
-		// (StackBase/StackLimit/DeallocationStack) in step with the running stack.
+		// A Windows fiber (CreateFiberEx), which keeps the TEB's stack fields in step with the
+		// running stack. The root (the thread's own fiber) has converted = true when fibers
+		// converted the thread (ConvertThreadToFiberEx) and must convert it back at shutdown.
 		void* fiber_handle = nullptr;
-		bool converted = false;  // the thread's own fiber: we called ConvertThreadToFiber
-		struct { void* sptr; size_t ssze; } stack;  // reserved range of the fiber stack
-		char* parked_sp = nullptr;      // a stack address in finish(), while parked there
-		void* resume_limit = nullptr;   // TEB StackLimit to set when resumed after release
+		bool converted = false;
+		struct { void* sptr; size_t ssze; } stack;  // the fiber stack's reserved range
 		static void __stdcall fiber_proc(void* that);
+		static Coroutine* make_root();
 #else
 		coro_context context;
 		coro_stack stack;
@@ -133,6 +133,13 @@ class Coroutine {
 		 * (finishing_releases_stack()) releases its stack's pages once control is on `next`.
 		 */
 		void finish(Coroutine& next, bool release_stack);
+
+		/**
+		 * Windows: the "central stack" size for V8 on this JS thread (see SetFiberStackLimit in
+		 * fibers.cc), larger than its own stack and every fiber stack, and smaller than any of
+		 * their addresses (checked). 0 elsewhere.
+		 */
+		static size_t central_stack_size();
 
 		/**
 		 * Returns address of the lowest usable byte in this Coroutine's stack.

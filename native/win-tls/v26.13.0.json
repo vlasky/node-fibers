@@ -1,0 +1,353 @@
+{
+	"version": "v26.13.0",
+	"guid": "CFE83E8F-9196-D10A-4C4C-44205044422E",
+	"age": 1,
+	"templateSize": 864,
+	"rawSize": 864,
+	"zeroFill": 0,
+	"source": {
+		"zip": "node-v26.13.0-win-x64.zip",
+		"zipSha256": "dcc60d59a0746999f99064a01c020445d54d84228c691cdbf25b49ac3b59150a",
+		"pdbArchive": "node_pdb.zip",
+		"pdbArchiveSha256": "d7c66db0cab81ec73672cd72e7dff8bf194a208f438c306ce4b37d61aabd93eb",
+		"exeSha256": "14319838b3f355e0398c13569a90270bce4fc68f25189f58c59b03dadae0e6d5"
+	},
+	"standalone": {
+		"sha256": "14319838b3f355e0398c13569a90270bce4fc68f25189f58c59b03dadae0e6d5",
+		"guid": "CFE83E8F-9196-D10A-4C4C-44205044422E",
+		"age": 1,
+		"sameBuild": true
+	},
+	"vars": [
+		{
+			"offset": 0,
+			"size": 1,
+			"name": "libcmt!tlssup::(unnamed)",
+			"module": "libcmt!tlssup",
+			"origin": "marker"
+		},
+		{
+			"offset": 4,
+			"size": 4,
+			"name": "libcmt!thread_safe_statics::_Init_thread_epoch",
+			"module": "libcmt!thread_safe_statics",
+			"origin": "symbol"
+		},
+		{
+			"offset": 8,
+			"size": 1,
+			"name": "libcmt!tlsdyn::__tls_guard",
+			"module": "libcmt!tlsdyn",
+			"origin": "symbol"
+		},
+		{
+			"offset": 16,
+			"size": 8,
+			"name": "libcmt!tlsdtor::dtor_list",
+			"module": "libcmt!tlsdtor",
+			"origin": "symbol"
+		},
+		{
+			"offset": 32,
+			"size": 256,
+			"name": "libcmt!tlsdtor::dtor_list_head",
+			"module": "libcmt!tlsdtor",
+			"origin": "symbol"
+		},
+		{
+			"offset": 288,
+			"size": 16,
+			"name": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu::(unnamed)",
+			"module": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 304,
+			"size": 32,
+			"name": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu::(unnamed)",
+			"module": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 336,
+			"size": 8,
+			"name": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu::(unnamed)",
+			"module": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 344,
+			"size": 8,
+			"name": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu::(unnamed)",
+			"module": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 352,
+			"size": 16,
+			"name": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu::(unnamed)",
+			"module": "node_crates!std-9bb8353cbe481272.std.2194e99ba9242378-cgu.0.rcgu",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 368,
+			"size": 1,
+			"name": "node::is_in_uncaught_exception",
+			"module": "node_base!node_errors",
+			"origin": "symbol"
+		},
+		{
+			"offset": 369,
+			"size": 1,
+			"name": "node::is_retrieving_js_stacktrace",
+			"module": "node_base!node_errors",
+			"origin": "symbol"
+		},
+		{
+			"offset": 376,
+			"size": 8,
+			"name": "node::thread_local_modpending",
+			"module": "node_base!node_binding",
+			"origin": "symbol"
+		},
+		{
+			"offset": 384,
+			"size": 4,
+			"name": "node::handle_cleanup_depth",
+			"module": "node_base!env",
+			"origin": "symbol"
+		},
+		{
+			"offset": 392,
+			"size": 184,
+			"name": "node_base!environment::builtin_loader",
+			"module": "node_base!environment",
+			"origin": "symbol",
+			"procs": [
+				"node::InitializePrimordials"
+			]
+		},
+		{
+			"offset": 576,
+			"size": 1,
+			"name": "guard variable for node_base!environment::builtin_loader",
+			"module": "node_base!environment",
+			"origin": "guard"
+		},
+		{
+			"offset": 584,
+			"size": 56,
+			"name": "v8::internal::wasm::wasm_traces_object",
+			"module": "v8_base_without_compiler!wasm-tracing",
+			"origin": "symbol"
+		},
+		{
+			"offset": 640,
+			"size": 8,
+			"name": "v8::internal::wasm::(anonymous namespace)::current_code_refs_scope",
+			"module": "v8_base_without_compiler!wasm-code-manager",
+			"origin": "symbol"
+		},
+		{
+			"offset": 648,
+			"size": 1,
+			"name": "v8::internal::trap_handler::TrapHandlerGuard::is_active_",
+			"module": "v8_base_without_compiler!handler-shared",
+			"origin": "symbol"
+		},
+		{
+			"offset": 656,
+			"size": 8,
+			"name": "v8::internal::maglev::thread_graph_labeller",
+			"module": "v8_base_without_compiler!maglev-graph-labeller",
+			"origin": "symbol"
+		},
+		{
+			"offset": 664,
+			"size": 8,
+			"name": "v8::internal::g_current_local_heap_",
+			"module": "v8_base_without_compiler!local-heap",
+			"origin": "symbol"
+		},
+		{
+			"offset": 672,
+			"size": 8,
+			"name": "v8::internal::(anonymous namespace)::pending_layout_change_object_address",
+			"module": "v8_base_without_compiler!heap",
+			"origin": "symbol"
+		},
+		{
+			"offset": 680,
+			"size": 8,
+			"name": "v8::internal::(anonymous namespace)::current_marking_barrier",
+			"module": "v8_base_without_compiler!heap-write-barrier",
+			"origin": "symbol"
+		},
+		{
+			"offset": 688,
+			"size": 4,
+			"name": "v8::internal::(anonymous namespace)::thread_id",
+			"module": "v8_base_without_compiler!thread-id",
+			"origin": "symbol"
+		},
+		{
+			"offset": 696,
+			"size": 8,
+			"name": "v8::internal::g_current_per_isolate_thread_data_",
+			"module": "v8_base_without_compiler!isolate",
+			"origin": "symbol"
+		},
+		{
+			"offset": 704,
+			"size": 8,
+			"name": "v8::internal::g_current_isolate_",
+			"module": "v8_base_without_compiler!isolate",
+			"origin": "symbol"
+		},
+		{
+			"offset": 712,
+			"size": 4,
+			"name": "v8::internal::(anonymous namespace)::current_per_thread_assert_data",
+			"module": "v8_base_without_compiler!assert-scope",
+			"origin": "symbol"
+		},
+		{
+			"offset": 716,
+			"size": 1,
+			"name": "v8::internal::(anonymous namespace)::tls_singleton_taken",
+			"module": "v8_base_without_compiler!assembler",
+			"origin": "symbol"
+		},
+		{
+			"offset": 720,
+			"size": 24,
+			"name": "v8::internal::(anonymous namespace)::tls_singleton_storage",
+			"module": "v8_base_without_compiler!assembler",
+			"origin": "symbol"
+		},
+		{
+			"offset": 744,
+			"size": 8,
+			"name": "lexer::last_error",
+			"module": "merve!merve",
+			"origin": "symbol"
+		},
+		{
+			"offset": 752,
+			"size": 12,
+			"name": "lexer::last_error_location",
+			"module": "merve!merve",
+			"origin": "symbol"
+		},
+		{
+			"offset": 764,
+			"size": 2,
+			"name": "abseil!raw_hash_set::seed",
+			"module": "abseil!raw_hash_set",
+			"origin": "symbol",
+			"procs": [
+				"absl::container_internal::(anonymous namespace)::InsertOldSooSlotAndInitializeControlBytes",
+				"absl::container_internal::(anonymous namespace)::ResizeEmptyNonAllocatedTableImpl",
+				"absl::container_internal::GrowSooTableToNextCapacityAndPrepareInsert<0,0>",
+				"absl::container_internal::GrowSooTableToNextCapacityAndPrepareInsert<16,1>",
+				"absl::container_internal::GrowSooTableToNextCapacityAndPrepareInsert<8,1>",
+				"absl::container_internal::PrepareInsertSmallNonSoo",
+				"absl::container_internal::ResizeAllocatedTableWithSeedChange"
+			]
+		},
+		{
+			"offset": 768,
+			"size": 1,
+			"name": "guard variable for abseil!raw_hash_set::seed",
+			"module": "abseil!raw_hash_set",
+			"origin": "guard"
+		},
+		{
+			"offset": 776,
+			"size": 8,
+			"name": "v8::base::(anonymous namespace)::thread_stack_start",
+			"module": "v8_libbase!platform",
+			"origin": "symbol"
+		},
+		{
+			"offset": 784,
+			"size": 4,
+			"name": "v8_libbase!platform::id",
+			"module": "v8_libbase!platform",
+			"origin": "symbol",
+			"procs": [
+				"v8::base::OS::GetCurrentThreadId"
+			]
+		},
+		{
+			"offset": 788,
+			"size": 1,
+			"name": "guard variable for v8_libbase!platform::id",
+			"module": "v8_libbase!platform",
+			"origin": "guard"
+		},
+		{
+			"offset": 792,
+			"size": 8,
+			"name": "absl::base_internal::thread_identity_ptr",
+			"module": "abseil!thread_identity",
+			"origin": "symbol"
+		},
+		{
+			"offset": 800,
+			"size": 8,
+			"name": "abseil!thread_identity::(unnamed)",
+			"module": "abseil!thread_identity",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 808,
+			"size": 8,
+			"name": "abseil!thread_identity::(unnamed)",
+			"module": "abseil!thread_identity",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 816,
+			"size": 1,
+			"name": "guard variable for absl::base_internal::thread_identity_ptr",
+			"module": "abseil!thread_identity",
+			"origin": "guard"
+		},
+		{
+			"offset": 824,
+			"size": 16,
+			"name": "liblief!logging::context",
+			"module": "liblief!logging",
+			"origin": "symbol"
+		},
+		{
+			"offset": 840,
+			"size": 1,
+			"name": "guard variable for liblief!logging::context",
+			"module": "liblief!logging",
+			"origin": "guard"
+		},
+		{
+			"offset": 848,
+			"size": 8,
+			"name": "v8::base::ContextualVariable<v8::internal::compiler::turboshaft::Tracing,v8::internal::compiler::turboshaft::Tracing>::top_",
+			"module": "v8_compiler!pipeline",
+			"origin": "symbol"
+		},
+		{
+			"offset": 856,
+			"size": 8,
+			"name": "v8::base::ContextualVariable<v8::internal::compiler::turboshaft::TypeInferenceReducerArgs,v8::internal::compiler::turboshaft::TypeInferenceReducerArgs>::top_",
+			"module": "v8_compiler!typed-optimizations-phase",
+			"origin": "symbol"
+		},
+		{
+			"offset": 864,
+			"size": 1,
+			"name": "libcmt!tlssup::(unnamed)",
+			"module": "libcmt!tlssup",
+			"origin": "marker"
+		}
+	]
+}

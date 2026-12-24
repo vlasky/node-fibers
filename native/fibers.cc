@@ -80,10 +80,11 @@ constexpr size_t kCppStackReserve = 1024 * 1024;
 // bounds for unlimited worker stacks; Linux has the same limit at 64 GiB.
 constexpr size_t kCentralStackSize = size_t{1} << 32;
 #elif defined(_WIN32)
-// SPIKE: Windows x64 stacks (thread and CreateFiberEx) can sit anywhere in the
-// 128 TiB user range, also below 4 GiB without high-entropy ASLR. 2 GiB: larger
-// than any stack, hopefully smaller than any stack's address (unverified).
-constexpr size_t kCentralStackSize = size_t{1} << 31;
+// Windows x64: thread and fiber stacks can sit anywhere in the user address space, also below
+// 1 GiB (an executable without high-entropy ASLR), where a constant large enough for every stack
+// wrapped V8's lower bound below zero and aborted on a garbage collection in a fiber. So the size
+// is derived per JS thread from its own stack and the fiber stack size, and every stack is
+// checked to lie high enough (Coroutine::central_stack_size, coroutine.cc).
 #else
 constexpr size_t kCentralStackSize = size_t{1} << 36;
 #endif
@@ -105,6 +106,9 @@ constexpr size_t kCentralStackSize = size_t{1} << 36;
  * stack switching of JSPI, which the check is for, is off (src/guards/jspi.ts).
  */
 void SetFiberStackLimit(Isolate* isolate, uintptr_t limit) {
+#if defined(_WIN32)
+	const size_t kCentralStackSize = Coroutine::central_stack_size();
+#endif
 	void* stack_start = fibers::ExchangeStackStart(reinterpret_cast<void*>(limit + kCentralStackSize));
 	isolate->SetStackLimit(limit);
 	fibers::ExchangeStackStart(stack_start);

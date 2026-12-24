@@ -1,0 +1,270 @@
+{
+	"version": "v24.9.0",
+	"guid": "CE745482-976F-7ABB-4C4C-44205044422E",
+	"age": 1,
+	"templateSize": 648,
+	"rawSize": 648,
+	"zeroFill": 0,
+	"source": {
+		"zip": "node-v24.9.0-win-x64.zip",
+		"zipSha256": "6873514c3e6a012917cc6f95ce48a6289253370d025f1b69db290d70feebfa6e",
+		"pdbArchive": "node_pdb.zip",
+		"pdbArchiveSha256": "e5216056aa08cfe87a45ab9c32f36a96168ec5a12ef514f9de4a2898807ba19e",
+		"exeSha256": "5f364598aa3017130b22908ff7c3db0fd05bd42d39fd65b79fd6bd3f73c73da6"
+	},
+	"standalone": {
+		"sha256": "5f364598aa3017130b22908ff7c3db0fd05bd42d39fd65b79fd6bd3f73c73da6",
+		"guid": "CE745482-976F-7ABB-4C4C-44205044422E",
+		"age": 1,
+		"sameBuild": true
+	},
+	"vars": [
+		{
+			"offset": 0,
+			"size": 1,
+			"name": "libcmt!tlssup::(unnamed)",
+			"module": "libcmt!tlssup",
+			"origin": "marker"
+		},
+		{
+			"offset": 8,
+			"size": 8,
+			"name": "node::crypto::root_certs_from_users",
+			"module": "libnode!crypto_context",
+			"origin": "symbol"
+		},
+		{
+			"offset": 16,
+			"size": 8,
+			"name": "node::crypto::root_cert_store",
+			"module": "libnode!crypto_context",
+			"origin": "symbol"
+		},
+		{
+			"offset": 24,
+			"size": 8,
+			"name": "node::thread_local_modpending",
+			"module": "libnode!node_binding",
+			"origin": "symbol"
+		},
+		{
+			"offset": 32,
+			"size": 120,
+			"name": "libnode!environment::builtin_loader",
+			"module": "libnode!environment",
+			"origin": "symbol",
+			"procs": [
+				"node::InitializePrimordials"
+			]
+		},
+		{
+			"offset": 152,
+			"size": 1,
+			"name": "guard variable for libnode!environment::builtin_loader",
+			"module": "libnode!environment",
+			"origin": "guard"
+		},
+		{
+			"offset": 160,
+			"size": 8,
+			"name": "v8::internal::wasm::(anonymous namespace)::current_code_refs_scope",
+			"module": "v8_base_without_compiler!wasm-code-manager",
+			"origin": "symbol"
+		},
+		{
+			"offset": 168,
+			"size": 4,
+			"name": "v8::internal::trap_handler::g_thread_in_wasm_code",
+			"module": "v8_base_without_compiler!handler-shared",
+			"origin": "symbol"
+		},
+		{
+			"offset": 176,
+			"size": 8,
+			"name": "v8::internal::g_current_local_heap_",
+			"module": "v8_base_without_compiler!local-heap",
+			"origin": "symbol"
+		},
+		{
+			"offset": 184,
+			"size": 8,
+			"name": "v8::internal::(anonymous namespace)::pending_layout_change_object_address",
+			"module": "v8_base_without_compiler!heap",
+			"origin": "symbol"
+		},
+		{
+			"offset": 192,
+			"size": 8,
+			"name": "v8::internal::(anonymous namespace)::current_marking_barrier",
+			"module": "v8_base_without_compiler!heap-write-barrier",
+			"origin": "symbol"
+		},
+		{
+			"offset": 200,
+			"size": 4,
+			"name": "v8::internal::(anonymous namespace)::thread_id",
+			"module": "v8_base_without_compiler!thread-id",
+			"origin": "symbol"
+		},
+		{
+			"offset": 208,
+			"size": 8,
+			"name": "v8::internal::g_current_per_isolate_thread_data_",
+			"module": "v8_base_without_compiler!isolate",
+			"origin": "symbol"
+		},
+		{
+			"offset": 216,
+			"size": 8,
+			"name": "v8::internal::g_current_isolate_",
+			"module": "v8_base_without_compiler!isolate",
+			"origin": "symbol"
+		},
+		{
+			"offset": 224,
+			"size": 4,
+			"name": "v8::internal::(anonymous namespace)::current_per_thread_assert_data",
+			"module": "v8_base_without_compiler!assert-scope",
+			"origin": "symbol"
+		},
+		{
+			"offset": 232,
+			"size": 1,
+			"name": "v8::internal::(anonymous namespace)::tls_singleton_taken",
+			"module": "v8_base_without_compiler!assembler",
+			"origin": "symbol"
+		},
+		{
+			"offset": 240,
+			"size": 24,
+			"name": "v8::internal::(anonymous namespace)::tls_singleton_storage",
+			"module": "v8_base_without_compiler!assembler",
+			"origin": "symbol"
+		},
+		{
+			"offset": 264,
+			"size": 4,
+			"name": "libuv!core::uv__crt_assert_enabled",
+			"module": "libuv!core",
+			"origin": "symbol"
+		},
+		{
+			"offset": 272,
+			"size": 8,
+			"name": "abseil!raw_hash_set::counter",
+			"module": "abseil!raw_hash_set",
+			"origin": "symbol",
+			"procs": [
+				"absl::container_internal::find_first_non_full<void>"
+			]
+		},
+		{
+			"offset": 280,
+			"size": 8,
+			"name": "abseil!raw_hash_set::seed",
+			"module": "abseil!raw_hash_set",
+			"origin": "symbol"
+		},
+		{
+			"offset": 288,
+			"size": 4,
+			"name": "abseil!raw_hash_set::(unnamed)",
+			"module": "abseil!raw_hash_set",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 296,
+			"size": 8,
+			"name": "v8::base::(anonymous namespace)::thread_stack_start",
+			"module": "v8_libbase!platform",
+			"origin": "symbol"
+		},
+		{
+			"offset": 304,
+			"size": 4,
+			"name": "v8_libbase!platform::id",
+			"module": "v8_libbase!platform",
+			"origin": "symbol",
+			"procs": [
+				"v8::base::OS::GetCurrentThreadId"
+			]
+		},
+		{
+			"offset": 308,
+			"size": 1,
+			"name": "guard variable for v8_libbase!platform::id",
+			"module": "v8_libbase!platform",
+			"origin": "guard"
+		},
+		{
+			"offset": 312,
+			"size": 4,
+			"name": "libcmt!thread_safe_statics::_Init_thread_epoch",
+			"module": "libcmt!thread_safe_statics",
+			"origin": "symbol"
+		},
+		{
+			"offset": 316,
+			"size": 1,
+			"name": "libcmt!tlsdyn::__tls_guard",
+			"module": "libcmt!tlsdyn",
+			"origin": "symbol"
+		},
+		{
+			"offset": 320,
+			"size": 8,
+			"name": "libcmt!tlsdtor::dtor_list",
+			"module": "libcmt!tlsdtor",
+			"origin": "symbol"
+		},
+		{
+			"offset": 336,
+			"size": 256,
+			"name": "libcmt!tlsdtor::dtor_list_head",
+			"module": "libcmt!tlsdtor",
+			"origin": "symbol"
+		},
+		{
+			"offset": 592,
+			"size": 8,
+			"name": "absl::base_internal::thread_identity_ptr",
+			"module": "abseil!thread_identity",
+			"origin": "symbol"
+		},
+		{
+			"offset": 600,
+			"size": 17,
+			"name": "abseil!thread_identity::(unnamed)",
+			"module": "abseil!thread_identity",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 620,
+			"size": 5,
+			"name": "abseil!sysinfo::(unnamed)",
+			"module": "abseil!sysinfo",
+			"origin": "unnamed"
+		},
+		{
+			"offset": 632,
+			"size": 8,
+			"name": "v8::base::ContextualVariable<v8::internal::compiler::turboshaft::Tracing,v8::internal::compiler::turboshaft::Tracing>::top_",
+			"module": "v8_compiler!pipeline",
+			"origin": "symbol"
+		},
+		{
+			"offset": 640,
+			"size": 8,
+			"name": "v8::base::ContextualVariable<v8::internal::compiler::turboshaft::TypeInferenceReducerArgs,v8::internal::compiler::turboshaft::TypeInferenceReducerArgs>::top_",
+			"module": "v8_compiler!typed-optimizations-phase",
+			"origin": "symbol"
+		},
+		{
+			"offset": 648,
+			"size": 1,
+			"name": "libcmt!tlssup::(unnamed)",
+			"module": "libcmt!tlssup",
+			"origin": "marker"
+		}
+	]
+}

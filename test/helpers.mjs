@@ -344,14 +344,14 @@ export function runChild(
 		});
 
 		child.on("exit", (code, signal) => {
-			// SPIKE (Windows): V8's fatal error ends the process with STATUS_BREAKPOINT (int3).
-			if (
-				process.platform === "win32" &&
-				signal === null &&
-				code === 0x80000003
-			) {
-				signal = "SIGTRAP";
-				code = null;
+			// Windows has no signals: a crash is an exit code. Map the ones a crash here ends with
+			// to the signal it would be on Linux and macOS.
+			if (process.platform === "win32" && signal === null) {
+				const crash = windowsCrashSignals.get(code);
+				if (crash !== undefined) {
+					signal = crash;
+					code = null;
+				}
 			}
 			clearTimeout(timer);
 			// Let the last stdout/stderr chunks arrive.
@@ -359,6 +359,18 @@ export function runChild(
 		});
 	});
 }
+
+// Exit codes of crashed Windows processes (NTSTATUS, as Node reports them) and the signal of the
+// same crash on Linux and macOS.
+const windowsCrashSignals = new Map([
+	[0x80000003, "SIGTRAP"], // STATUS_BREAKPOINT: V8's fatal error (int3)
+	[3, "SIGABRT"], // abort() in the static CRT (fibers' Fatal)
+	[0x40000015, "SIGABRT"], // STATUS_FATAL_APP_EXIT: abort() with an error report
+	[0xc0000409, "SIGABRT"], // STATUS_STACK_BUFFER_OVERRUN: __fastfail, also abort()
+	[0xc0000005, "SIGSEGV"], // STATUS_ACCESS_VIOLATION
+	[0xc00000fd, "SIGSEGV"], // STATUS_STACK_OVERFLOW
+	[0xc000001d, "SIGILL"], // STATUS_ILLEGAL_INSTRUCTION
+]);
 
 /** Asserts a child exited with code 0 and no signal; shows its output otherwise. */
 export function assertCleanExit(result, label = "child") {
@@ -390,6 +402,12 @@ export function tmpDir() {
 
 after(() => {
 	for (const dir of tmpDirs) {
-		rmSync(dir, { recursive: true, force: true });
+		// Retries: on Windows a just-exited child or a virus scanner can hold a file briefly.
+		rmSync(dir, {
+			recursive: true,
+			force: true,
+			maxRetries: 5,
+			retryDelay: 200,
+		});
 	}
 });

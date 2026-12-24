@@ -60,7 +60,7 @@ const musl =
 const supported =
 	(process.platform === "linux" && process.arch === "x64" && !musl) ||
 	(process.platform === "darwin" && process.arch === "arm64") ||
-	(process.platform === "win32" && process.arch === "x64"); // SPIKE
+	(process.platform === "win32" && process.arch === "x64");
 
 if (!supported) {
 	throw codedError(

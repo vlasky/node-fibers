@@ -1,6 +1,7 @@
 name: CI
 
-# Every push and pull request: lint, then the suite on Node 24 and 26, on x64 Linux and arm64 macOS.
+# Every push and pull request: lint, then the suite on Node 24 and 26, on x64 Linux, x64 Windows and
+# arm64 macOS.
 # v* tags also: the stress pass, the prebuilt binaries, and the npm release.
 #
 # macOS runners: GitHub's hosted macOS arm64 runners are often unavailable (a job that gets none
@@ -34,6 +35,45 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm exec biome ci src scripts test
       - run: pnpm run typecheck
+      - name: native/win_tls_table.h is generated from native/win-tls/*.json
+        run: node scripts/win-tls-table.mjs --check
+
+  windows-versions:
+    # The Node versions Windows tests use: exact versions from the thread-local table (a Node
+    # release fibers does not know yet would fail every run until the table has it).
+    runs-on: ubuntu-24.04
+    outputs:
+      latest: ${{ steps.versions.outputs.latest }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - id: versions
+        run: echo "latest=$(node scripts/win-tls-releases.mjs latest)" >> "$GITHUB_OUTPUT"
+
+  test-windows:
+    needs: windows-versions
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.windows-versions.outputs.latest) }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run build
+      - run: pnpm test
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: pnpm run test:stress
 
   test:
     strategy:

@@ -10,6 +10,9 @@
 // classifies it by (demangled) name, and computes its offset from the thread
 // pointer. Main-executable TLS on x86-64 is static TLS (TLS variant II, local-
 // exec model), so the offset from %fs:0 is the same on every OS thread.
+// macOS reads the main image's Mach-O symbol table in memory; Windows, whose
+// node.exe has no symbol table, uses a table generated from the official
+// builds' PDBs (see tls.cc).
 #pragma once
 
 #include <cstddef>
@@ -99,7 +102,7 @@ void CheckTlsAfterExit();
 // The base address that every TlsVar::tp_offset is relative to, on the calling
 // OS thread.
 #if defined(__APPLE__) || defined(_WIN32)
-// Windows (SPIKE): node.exe's TLS block on this thread,
+// Windows: node.exe's TLS block on this thread,
 // ((void**)TEB->ThreadLocalStoragePointer)[_tls_index].
 // Mach-O: thread-locals live in a per-thread block that dyld allocates (one
 // pthread key per image), not at a fixed offset from the thread pointer. The
