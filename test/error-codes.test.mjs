@@ -114,7 +114,9 @@ describe("ERR_FIBER_STACK_ALLOC", () => {
 			caseName: "stack-alloc",
 			timeout: 60_000,
 			beforeRun(child, { vmSize }) {
-				const limit = vmSize + 64 * 1024 * 1024;
+				// Half a stack over one more 128 MiB stack (fixture): the second new stack fails,
+				// leaving ~64 MiB for V8 to collect garbage and build the error.
+				const limit = vmSize + 192 * 1024 * 1024;
 				execFileSync("prlimit", [
 					`--pid=${child.pid}`,
 					`--as=${limit}:${limit}`,
@@ -129,8 +131,8 @@ describe("ERR_FIBER_STACK_ALLOC", () => {
 			from: "startOne",
 		});
 		assert.ok(
-			failure.startedBefore > 0,
-			"at least one fiber started before it",
+			failure.startedBefore >= 2,
+			"the pooled stack and one newly mapped stack were used before it",
 		);
 		observed.equal(
 			failure.error.message,

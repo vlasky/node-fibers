@@ -12,7 +12,11 @@ const vmSize = () =>
 switch (caseName) {
 	case "stack-alloc": {
 		// The test limits this process's address space (prlimit --as) to its current size plus
-		// 64 MiB, then lets it continue: fibers are started until Fiber.run rejects.
+		// 192 MiB, then lets it continue: fibers are started until Fiber.run rejects. With 128 MiB
+		// stacks the pooled warm-up stack is reused, one new stack fits, and the next fails with
+		// about 64 MiB of headroom left for V8. (With 2 MiB stacks the cap left as little as
+		// 64 KiB, and V8's first minor GC could abort for want of a heap page.)
+		Fiber.setStackSize(128 * 1024 * 1024);
 		await Fiber.run(() => 1);
 		await report({ ready: true, vmSize: vmSize() });
 		await waitForContinue();
