@@ -1,11 +1,12 @@
-# @mrwinston/fibers
+# @vlasky/fibers
 
-Fibers for **stock Node.js 24 and 26** on **x64 Linux**. Call promise-returning code from a plain
+Fibers for **stock Node.js 24 and 26** on **x64 Linux** and **arm64 macOS** (Apple Silicon). Call
+promise-returning code from a plain
 synchronous function: only the calling fiber waits, while the event loop and every other fiber
 keep running.
 
 ```js
-import { Fiber } from "@mrwinston/fibers";
+import { Fiber } from "@vlasky/fibers";
 import { readFile } from "node:fs/promises";
 
 const readText = Fiber.wrap(readFile); // looks synchronous, doesn't block the thread
@@ -25,6 +26,12 @@ const config = await Fiber.run(() => loadConfig("config.json"));
 
 The native core is derived from [node-fibers](https://github.com/laverdet/node-fibers), which no
 longer works on current Node.js. It needs no patched Node: it runs on the official binaries.
+
+This package is a fork of [`@mrwinston/fibers`](https://github.com/mister-winston/node-fibers)
+that adds arm64 macOS, so that Mac developers can run locally the same fibers code their servers
+run on Linux. Changes are offered upstream. The two packages cannot be loaded in the same process
+(the second throws `ERR_FIBER_ALREADY_LOADED`): an app and its dependencies must use one or the
+other.
 
 ## Contents
 
@@ -48,30 +55,40 @@ longer works on current Node.js. It needs no patched Node: it runs on the offici
   install, and load only if their thread-local variables are known (see
   [Upgrading Node.js](#upgrading-nodejs)).
 - **x64 Linux with glibc 2.34 or later** (Debian 12, Ubuntu 22.04, RHEL 9, Amazon Linux 2023,
-  or later). Not macOS, Windows, arm64 or musl (Alpine).
+  or later), or **arm64 macOS 13.5 or later** (tested on macOS 15). Not Windows, Linux on arm64,
+  musl (Alpine) or Intel Macs (including x64 Node under Rosetta).
 - **An unstripped `node` executable.** The addon reads the binary's symbol table. Official
-  builds and nvm/fnm/Volta downloads have it. Some distribution packages strip it, and the addon
-  then refuses to load with `ERR_FIBER_UNSUPPORTED_NODE`.
+  builds, nvm/fnm/Volta downloads and the `node` that Meteor 3.5 and 3.6 bundle have it. Some
+  distribution packages strip it, and the addon then refuses to load with
+  `ERR_FIBER_UNSUPPORTED_NODE`. On macOS, `strip -x` gives that error too; a full `strip` also
+  removes the exports that every native addon needs, so the process crashes when it loads one.
 - **No CET shadow stacks.** A node built with shadow stacks (SHSTK) breaks any stack switching.
 
 ## Install
 
 ```sh
-npm install @mrwinston/fibers
-# or: pnpm add @mrwinston/fibers / yarn add @mrwinston/fibers
+npm install @vlasky/fibers
+# or: pnpm add @vlasky/fibers / yarn add @vlasky/fibers / meteor npm install @vlasky/fibers
 ```
 
-On Node 24 and 26 the install uses the prebuilt binary and compiles nothing. On other versions
-it compiles with node-gyp, which needs `g++`, `make` and `python3`.
+On Node 24 and 26 the install uses the prebuilt binary and compiles nothing, on Linux and on
+macOS. On other versions it compiles with node-gyp, which needs `g++`, `make` and `python3` on
+Linux, and Xcode's command line tools on macOS (`xcode-select --install`).
 
-Fibers only works on x64 Linux, but the package installs on every platform. This lets an app
-that also runs elsewhere (on a developer's Mac, for example) list it as a dependency. On any
-other platform the install succeeds without building anything, and the package does not work
-there: importing it throws `ERR_FIBER_UNSUPPORTED_PLATFORM`. Import it only on x64 Linux.
+On macOS a failed build does not fail the install: many apps run fibers only in production on
+Linux, and their developers' Macs need not have a compiler. The install prints a warning, and
+importing the package throws `ERR_FIBER_NOT_BUILT` until it is built (`npm rebuild
+@vlasky/fibers`).
+
+Fibers only works on x64 Linux and arm64 macOS, but the package installs on every platform. This
+lets an app that also runs elsewhere list it as a dependency. On any other platform the install
+succeeds without building anything, and the package does not work there: importing it throws
+`ERR_FIBER_UNSUPPORTED_PLATFORM`.
 
 The package is CommonJS with an ES module entry that re-exports it, so `import` and `require`
 load the same copy. Only one copy may be loaded per process; a second copy throws
-`ERR_FIBER_ALREADY_LOADED` when it loads (check with `npm ls @mrwinston/fibers`).
+`ERR_FIBER_ALREADY_LOADED` when it loads. That includes `@mrwinston/fibers`, the package this one
+is forked from (check with `npm ls @vlasky/fibers @mrwinston/fibers`).
 
 ## Usage
 
@@ -272,7 +289,8 @@ error shows the async callers of `Fiber.run`), and the load-time codes, which ar
 | `ERR_FIBER_STACK_SIZE_LOCKED`         | `Fiber.setStackSize`              | called after the first `Fiber.run` in the process                            |
 | `ERR_FIBER_STACK_ALLOC`               | `Fiber.run` (`RangeError`)        | no memory could be mapped for a fiber stack                                  |
 | `ERR_FIBER_ALREADY_LOADED`            | `import` / `require`              | another copy of the package is already loaded in this process                |
-| `ERR_FIBER_UNSUPPORTED_PLATFORM`      | `import` / `require`              | not x64 Linux                                                                |
+| `ERR_FIBER_UNSUPPORTED_PLATFORM`      | `import` / `require`              | not x64 Linux or arm64 macOS                                                 |
+| `ERR_FIBER_NOT_BUILT`                 | `import` / `require`              | no native binary: no prebuilt one for this Node, and the install's build failed (see [Install](#install)) |
 | `ERR_FIBER_UNSUPPORTED_NODE`          | `import` / `require`              | this `node` binary can't be used: stripped, unknown thread-locals, or an unexpected layout; the message says which |
 
 Errors for invalid arguments (`TypeError`, `RangeError`) have no code.
@@ -283,8 +301,9 @@ Errors for invalid arguments (`TypeError`, `RangeError`) have no code.
   a promise that never settles stays suspended until its thread ends, with its stack and
   everything it references; the garbage collector can't free it.
 - **Memory per fiber.** Each live fiber reserves 2 MiB of virtual memory and 2 memory mappings.
-  With the default `vm.max_map_count` (65530), about 30,000 fibers can be suspended at once.
-  There is no concurrency cap; beyond that, `Fiber.run` rejects with a `RangeError`.
+  On Linux, with the default `vm.max_map_count` (65530), about 30,000 fibers can be suspended at
+  once. macOS has no such limit: over 100,000 suspended fibers were tested. There is no
+  concurrency cap; beyond that, `Fiber.run` rejects with a `RangeError`.
 - **Stacks keep their address.** Beyond `poolSize`, finished fibers release their memory (RSS
   and commit charge go back), but their address range and mappings stay until the thread ends,
   so the mapping count stays at its peak. About 15 KB per peak-concurrent fiber also stays
@@ -312,6 +331,13 @@ Errors for invalid arguments (`TypeError`, `RangeError`) have no code.
   inside `JSON.stringify`, `JSON.parse` revivers, `v8.serialize`, `structuredClone`, proxy traps
   and `require(esm)` is tested with many fibers at once. While one fiber is suspended inside
   `Error.prepareStackTrace`, other fibers get the default stack format.
+- **Very large worker stacks.** In a worker created with `resourceLimits.stackSizeMb` above 4096
+  (macOS) or 65536 (Linux), recursion deeper than that after a fiber has run in the worker aborts
+  the process (`Check failed: IsOnCentralStack()`) on Node 26, instead of throwing a
+  `RangeError`. Node 24 is not affected.
+- **macOS: thread-local sizes.** Mach-O symbols carry no sizes, so on macOS the addon can't
+  notice that a new V8 widened one of the thread-locals it swaps (Linux refuses to load then).
+  This is one more reason to test a Node.js upgrade (see below).
 
 ## Upgrading Node.js
 
@@ -325,7 +351,7 @@ refusing to load: this node binary has thread-local variables that fibers does n
 ```
 
 It needs a new release of this package that classifies them; test a Node.js upgrade before
-deploying it. `node -e "import('@mrwinston/fibers').then(m => console.log(m.Fiber._tlsLayout()))"`
+deploying it. `node -e "import('@vlasky/fibers').then(m => console.log(m.Fiber._tlsLayout()))"`
 prints how the running binary's thread-locals are handled.
 
 ## Environment variables
@@ -345,8 +371,12 @@ a separate thread.
 
 V8 keeps the identity of the current thread (its thread id, stack start and a few scope
 variables) in C++ `thread_local` variables, which no API reaches. The addon finds every
-thread-local of the `node` executable through its ELF symbol table, classifies each one by name,
-and saves and restores the per-fiber ones at every switch:
+thread-local of the `node` executable through its symbol table, classifies each one by name,
+and saves and restores the per-fiber ones at every switch. On Linux it reads the ELF symbol
+table, and a variable's address is a fixed offset from the thread pointer. On macOS it reads the
+main image's Mach-O symbol table in memory; addresses come from each variable's TLV descriptor
+(dyld's per-thread block) and sizes from the template symbols (`$tlv$init`), since Mach-O symbols
+carry none. Either way, loading is refused if a variable is unknown or the layout is unexpected:
 
 | class                   | variables                                                                                                                         | at a switch                          |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
@@ -365,7 +395,7 @@ Other details:
 
 | file                      | contents                                                                         |
 | ------------------------- | -------------------------------------------------------------------------------- |
-| `native/libcoro/`         | libcoro, as vendored by node-fibers: stack allocation and the x86-64 switch      |
+| `native/libcoro/`         | libcoro, as vendored by node-fibers: stack allocation, the x86-64 switch and an arm64 switch for macOS |
 | `native/coroutine.{h,cc}` | coroutines on libcoro stacks: pool, `transfer`, `finish`                         |
 | `native/fibers.cc`        | the native core: `start`, `suspend`, `resume`, Node/V8 integration               |
 | `native/tls.{h,cc}`       | finds, checks and swaps V8's thread-locals; cites the V8 source behind each rule |
@@ -373,7 +403,8 @@ Other details:
 
 ## Performance
 
-Node 26.13.1, 16 CPUs (`bench/bench.mjs`; results vary ±20% between runs):
+Measured upstream on x64 Linux, Node 26.13.1, 16 CPUs (results vary ±20% between runs; the
+benchmark script is not part of this repository):
 
 |                                                           | fibers            | async/await   |
 | --------------------------------------------------------- | ----------------- | ------------- |
@@ -387,15 +418,14 @@ The cost of a switch does not grow with the number of suspended fibers.
 
 ## Development
 
-Needs `g++`, `make`, `python3` and pnpm.
+Needs pnpm, and `g++`, `make` and `python3` on Linux or Xcode's command line tools on macOS.
 
 ```sh
 pnpm install
 pnpm run build                    # typecheck, dist/ (tsdown), build/Release/fibers.node
-pnpm run prebuilds                # prebuilds/linux-x64/node-{137,147}/ for Node 24 and 26 (via fnm)
+pnpm run prebuilds                # prebuilds/<platform>-<arch>/node-{137,147}/ for Node 24 and 26 (via fnm)
 pnpm test                         # the test suite (needs pnpm run build first)
 pnpm run test:stress              # the suite under 3 GC/JIT stress settings, as on release tags
-node bench/bench.mjs              # benchmark
 ```
 
 The tests are in `test/`. Each `<subject>.test.mjs` runs with `node --test` and imports
@@ -409,17 +439,17 @@ starts `test/fixture-<subject>.mjs`, which sends its results back with `report()
 `readme.test.mjs` checks that every error code in the source is in this README and tested, and
 that every API heading has a test.
 
-CI (Bitbucket Pipelines) runs the suite on Node 24 and 26 for every push, and the stress pass on
-`v*` tags. It builds the prebuilt binaries on Debian 12, and `scripts/check-prebuilds.mjs` fails
-the pipeline if they need a newer glibc or libstdc++ than [Requirements](#requirements) names.
-Pushing a `v*` tag that matches `package.json`'s version publishes to npm.
-
-`prototypes/` holds earlier approaches (a V8 patch, an addon with an OS thread per fiber, and a
-first version of this design). They are kept for reference and are not part of the package.
+CI (GitHub Actions, `.github/workflows/ci.yml`) runs the suite on Node 24 and 26 on x64 Linux and
+arm64 macOS for every push and pull request, and the stress pass on `v*` tags. It builds the
+prebuilt binaries on Ubuntu 22.04 and macOS, and `scripts/check-prebuilds.mjs` fails the run if
+they need a newer glibc, libstdc++ or macOS than [Requirements](#requirements) names. Pushing a
+`v*` tag that matches `package.json`'s version publishes to npm, with provenance.
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The native code is derived from
+MIT; see [LICENSE](LICENSE). This package is a fork of
+[`@mrwinston/fibers`](https://github.com/mister-winston/node-fibers) (MIT), which adds the
+promise-based API and the thread-local handling for current Node.js. The native code is derived from
 [node-fibers](https://github.com/laverdet/node-fibers) (MIT, Copyright 2011 Marcel Laverdet).
 `native/libcoro/` is libcoro by Marc Alexander Lehmann, under the BSD 2-clause license or GPL 2+ (see
 `native/libcoro/LICENSE`).

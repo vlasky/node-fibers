@@ -35,7 +35,7 @@ function runExample(code, names, values, epilogue) {
 	return new AsyncFunction(...names, `${body}\n${epilogue ?? ""}`)(...values);
 }
 
-const introExample = `import { Fiber } from "@mrwinston/fibers";
+const introExample = `import { Fiber } from "@vlasky/fibers";
 import { readFile } from "node:fs/promises";
 
 const readText = Fiber.wrap(readFile); // looks synchronous, doesn't block the thread

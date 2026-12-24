@@ -4,7 +4,7 @@
 import "./helpers.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync } from "node:fs";
+import { copyFileSync, cpSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
@@ -41,6 +41,45 @@ describe("loading the package", () => {
 		});
 	}
 
+	test("a supported platform with no native binary throws ERR_FIBER_NOT_BUILT", async () => {
+		// What an install whose build failed leaves on macOS (README: Install).
+		const copy = join(tmpDir(), "dist");
+		cpSync(join(rootDir, "dist"), copy, { recursive: true });
+		const result = await runChild(FIXTURE, {
+			caseName: "not-built",
+			args: [join(copy, "index.js")],
+		});
+		assertCleanExit(result, "not-built");
+		const [report] = result.reports;
+		expectReported(report, { code: "ERR_FIBER_NOT_BUILT", name: "Error" });
+		observed.match(report.error.message, /npm rebuild @vlasky\/fibers/);
+	});
+
+	test("on macOS a failed build still lets the install succeed", () => {
+		// Apps whose production runs on Linux must install on a Mac without Xcode tools (README:
+		// Install). The copy has no prebuilds/, so the script builds, with a node-gyp that fails.
+		const copy = tmpDir();
+		cpSync(join(rootDir, "scripts"), join(copy, "scripts"), {
+			recursive: true,
+		});
+		const failingGyp = join(copy, "node-gyp-fails.mjs");
+		writeFileSync(failingGyp, "process.exit(1);\n");
+		const asMacArm64 =
+			'data:text/javascript,Object.defineProperty(process,"platform",{value:"darwin"});' +
+			'Object.defineProperty(process,"arch",{value:"arm64"})';
+		const result = spawnSync(
+			process.execPath,
+			["--import", asMacArm64, join(copy, "scripts", "install.mjs")],
+			{
+				encoding: "utf8",
+				env: { ...process.env, npm_config_node_gyp: failingGyp },
+			},
+		);
+		assert.equal(result.status, 0, `stderr:\n${result.stderr}`);
+		observed.match(result.stderr, /building from source failed/);
+		observed.match(result.stderr, /ERR_FIBER_NOT_BUILT/);
+	});
+
 	test("another platform throws ERR_FIBER_UNSUPPORTED_PLATFORM", async () => {
 		const result = await runChild(FIXTURE, { caseName: "platform" });
 		assertCleanExit(result, "platform");
@@ -49,10 +88,7 @@ describe("loading the package", () => {
 			code: "ERR_FIBER_UNSUPPORTED_PLATFORM",
 			name: "Error",
 		});
-		observed.match(
-			report.error.message,
-			/\(this is freebsd-\w+\)/,
-		);
+		observed.match(report.error.message, /\(this is freebsd-\w+\)/);
 	});
 
 	test("on another platform the install script builds nothing and succeeds", () => {

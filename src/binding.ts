@@ -45,7 +45,7 @@ if (loadedFrom !== undefined) {
 		new Error(
 			`fibers is already loaded from ${String(loadedFrom)}; a second copy ` +
 				`(${import.meta.filename}) in the same process is not supported. Make sure only one ` +
-				"copy is installed (npm ls @mrwinston/fibers).",
+				"copy is installed (npm ls @vlasky/fibers @mrwinston/fibers).",
 		),
 		"ERR_FIBER_ALREADY_LOADED",
 	);
@@ -73,10 +73,31 @@ const prebuilt = joinPath(
 	"fibers.node",
 );
 
+const built = joinPath(
+	import.meta.dirname,
+	"..",
+	"build",
+	"Release",
+	"fibers.node",
+);
+
+if (!existsSync(prebuilt) && !existsSync(built)) {
+	// The install had no prebuilt binary for this Node and could not compile one. On macOS it
+	// still succeeds then (scripts/install.mjs), for apps whose production runs on Linux.
+	throw codedError(
+		new Error(
+			`fibers has no native binary for ${process.platform}-${process.arch}, Node ` +
+				`${process.version} (ABI ${process.versions.modules}): there is no prebuilt one ` +
+				"for this Node version and building it from source failed during install. Install " +
+				"a C++ toolchain (macOS: xcode-select --install; Linux: g++, make, python3), then " +
+				"run npm rebuild @vlasky/fibers.",
+		),
+		"ERR_FIBER_NOT_BUILT",
+	);
+}
+
 export const binding: Binding = createRequire(import.meta.url)(
-	existsSync(prebuilt)
-		? prebuilt
-		: joinPath(import.meta.dirname, "..", "build", "Release", "fibers.node"),
+	existsSync(prebuilt) ? prebuilt : built,
 );
 
 Object.defineProperty(globalThis, loadedKey, { value: import.meta.filename });

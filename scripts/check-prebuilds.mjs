@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // Checks that the prebuilt binaries load on the oldest system the README names (Requirements):
-// none of the versioned symbols they need is newer than that system's glibc and libstdc++.
-// What a binary needs depends on the image it was built in, so a newer build image raises it
-// without a change in this repository. CI runs this before it packs the tarball.
-//   node scripts/check-prebuilds.mjs    needs objdump (binutils)
+// - linux-*: none of the versioned symbols they need is newer than that system's glibc and
+//   libstdc++ (objdump -T, binutils);
+// - darwin-*: an arm64 Mach-O whose minimum macOS version (LC_BUILD_VERSION) is not newer than
+//   the README's (read here, so this runs on any OS).
+// What a binary needs depends on the image or SDK it was built with, so a newer build machine
+// raises it without a change in this repository. CI runs this before it packs the tarball.
+//   node scripts/check-prebuilds.mjs
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -11,6 +14,9 @@ import path from "node:path";
 
 // glibc 2.34 and the libstdc++ of GCC 11: Debian 12, Ubuntu 22.04, RHEL 9, Amazon Linux 2023.
 const newestAllowed = { GLIBC: "2.34", GLIBCXX: "3.4.29", CXXABI: "1.3.13" };
+
+// macOS 13.5: the oldest macOS that Node 24 and 26 support.
+const newestMacosAllowed = "13.5";
 
 const root = path.join(import.meta.dirname, "..");
 const prebuilds = path.join(root, "prebuilds");
@@ -42,7 +48,70 @@ if (binaries.length === 0) {
 
 let failed = false;
 
+/** The minimum macOS version of an arm64 Mach-O file, or an error message. */
+function macosMinimum(binary) {
+	const data = fs.readFileSync(binary);
+	const MH_MAGIC_64 = 0xfeedfacf;
+	const CPU_TYPE_ARM64 = 0x0100000c;
+	const LC_BUILD_VERSION = 0x32;
+	const PLATFORM_MACOS = 1;
+
+	if (data.length < 32 || data.readUInt32LE(0) !== MH_MAGIC_64) {
+		return { error: "not a 64-bit Mach-O file" };
+	}
+
+	if (data.readUInt32LE(4) !== CPU_TYPE_ARM64) {
+		return { error: "not an arm64 Mach-O file" };
+	}
+
+	const ncmds = data.readUInt32LE(16);
+	let offset = 32;
+
+	for (let i = 0; i < ncmds && offset + 8 <= data.length; i++) {
+		const cmd = data.readUInt32LE(offset);
+		const cmdsize = data.readUInt32LE(offset + 4);
+
+		if (
+			cmd === LC_BUILD_VERSION &&
+			data.readUInt32LE(offset + 8) === PLATFORM_MACOS
+		) {
+			const minos = data.readUInt32LE(offset + 12);
+			return {
+				version: `${minos >>> 16}.${(minos >>> 8) & 0xff}.${minos & 0xff}`,
+			};
+		}
+
+		if (cmdsize < 8) {
+			break;
+		}
+
+		offset += cmdsize;
+	}
+
+	return { error: "no macOS LC_BUILD_VERSION load command" };
+}
+
 for (const binary of binaries) {
+	const name = path.relative(root, binary);
+
+	if (name.startsWith(`darwin-`) || name.includes(`${path.sep}darwin-`)) {
+		const { version, error } = macosMinimum(binary);
+
+		if (error !== undefined) {
+			failed = true;
+			console.error(`check-prebuilds: ${name}: ${error}`);
+		} else if (isNewer(version, newestMacosAllowed)) {
+			failed = true;
+			console.error(
+				`check-prebuilds: ${name} needs macOS ${version}, newer than the README's Requirements allow (${newestMacosAllowed})`,
+			);
+		} else {
+			console.log(`check-prebuilds: ${name} ok (macOS ${version})`);
+		}
+
+		continue;
+	}
+
 	const objdump = spawnSync("objdump", ["-T", binary], { encoding: "utf8" });
 
 	if (objdump.status !== 0) {
@@ -55,7 +124,6 @@ for (const binary of binaries) {
 	const tooNew = [
 		...objdump.stdout.matchAll(/\((GLIBC|GLIBCXX|CXXABI)_([\d.]+)\)\s+(\S+)/g),
 	].filter(([, library, version]) => isNewer(version, newestAllowed[library]));
-	const name = path.relative(root, binary);
 
 	if (tooNew.length === 0) {
 		console.log(`check-prebuilds: ${name} ok`);
@@ -76,7 +144,7 @@ for (const binary of binaries) {
 
 if (failed) {
 	console.error(
-		"check-prebuilds: build the binaries in an older image, or raise the Requirements in the README and newestAllowed here.",
+		"check-prebuilds: build the binaries in an older image or with an older deployment target, or raise the Requirements in the README and the limits here.",
 	);
 	process.exit(1);
 }

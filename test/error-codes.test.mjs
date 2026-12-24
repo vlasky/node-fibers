@@ -107,7 +107,9 @@ describe("ERR_FIBER_REQUIRE_IN_PROGRESS", () => {
 
 describe("ERR_FIBER_STACK_ALLOC", () => {
 	// Linux only: needs prlimit --as and /proc/self/status (macOS does not enforce RLIMIT_AS).
-	test("Fiber.run rejects with a RangeError when no fiber stack can be mapped", { skip: process.platform !== "linux" }, async () => {
+	test("Fiber.run rejects with a RangeError when no fiber stack can be mapped", {
+		skip: process.platform !== "linux",
+	}, async () => {
 		const result = await runChild("fixture-error-codes.mjs", {
 			caseName: "stack-alloc",
 			timeout: 60_000,

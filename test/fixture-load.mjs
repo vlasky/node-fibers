@@ -46,6 +46,12 @@ switch (caseName) {
 		break;
 	}
 
+	case "not-built": {
+		// argv[3]: index.js of a copy of dist/ with no prebuilds/ or build/ beside it.
+		await load(pathToFileURL(process.argv[3]).href);
+		break;
+	}
+
 	case "platform": {
 		Object.defineProperty(process, "platform", { value: "freebsd" });
 		await load();

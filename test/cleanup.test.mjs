@@ -60,7 +60,9 @@ describe("cleanup", () => {
 		}
 	});
 
-	test("stack mappings keep their address and released stacks hold no memory (child, /proc/self/maps)", { skip: process.platform !== "linux" }, async () => {
+	test("stack mappings keep their address and released stacks hold no memory (child, /proc/self/maps)", {
+		skip: process.platform !== "linux",
+	}, async () => {
 		const result = await runChild("fixture-cleanup.mjs", { caseName: "maps" });
 		assertCleanExit(result);
 		const [first, finished, reused] = result.reports;
