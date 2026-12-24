@@ -19,9 +19,14 @@
 #include "coroutine.h"
 #include <assert.h>
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
+#include <intrin.h>
 #else
 #include <sys/mman.h>
 #endif
@@ -121,8 +126,10 @@ thread_local void* tl_probe_return = NULL;
 // back to the creator, and from the next switch on run the trampoline.
 void __stdcall Coroutine::fiber_proc(void* that) {
 	Coroutine* self = static_cast<Coroutine*>(that);
-	ULONG_PTR low = 0, high = 0;
-	GetCurrentThreadStackLimits(&low, &high);
+	// TEB: NT_TIB.StackBase (+0x08) and DeallocationStack (+0x1478), what
+	// GetCurrentThreadStackLimits returns (Windows 8+; node-gyp targets Windows 7 headers).
+	uintptr_t high = __readgsqword(0x08);
+	uintptr_t low = __readgsqword(0x1478);
 	self->stack.sptr = reinterpret_cast<void*>(low);
 	self->stack.ssze = high - low;
 	SwitchToFiber(tl_probe_return);
