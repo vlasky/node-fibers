@@ -101,6 +101,34 @@ bool high_enough(void* top) {
 }
 }  // namespace
 
+// Process mitigation policies fibers is not tested with: hardware-enforced stack protection (CET
+// shadow stacks; Windows switches shadow stacks with fibers, but that was not tested) and Control
+// Flow Guard. The official node.exe opts in to neither (no CETCOMPAT, no GUARD_CF), so they are
+// on only if a policy forces them. Returns an error message, or "".
+static std::string check_mitigation_policies() {
+	using GetPolicy = BOOL(WINAPI*)(HANDLE, int, PVOID, SIZE_T);
+	auto get_policy = reinterpret_cast<GetPolicy>(reinterpret_cast<void*>(
+		GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessMitigationPolicy")));
+	if (get_policy == NULL) {
+		return "";
+	}
+	// PROCESS_MITIGATION_POLICY values and the first flag of each policy's structure.
+	const int kControlFlowGuardPolicy = 7;   // EnableControlFlowGuard
+	const int kUserShadowStackPolicy = 15;  // EnableUserShadowStack
+	DWORD flags = 0;
+	if (get_policy(GetCurrentProcess(), kUserShadowStackPolicy, &flags, sizeof flags) &&
+		(flags & 1) != 0) {
+		return "hardware-enforced stack protection (CET shadow stacks) is on for this process; "
+			   "fibers is not tested with it";
+	}
+	flags = 0;
+	if (get_policy(GetCurrentProcess(), kControlFlowGuardPolicy, &flags, sizeof flags) &&
+		(flags & 1) != 0) {
+		return "Control Flow Guard is on for this process; fibers is not tested with it";
+	}
+	return "";
+}
+
 std::string Coroutine::init(v8::Isolate* isolate) {
 	static std::once_flag once;
 	std::call_once(once, [] {
@@ -114,6 +142,10 @@ std::string Coroutine::init(v8::Isolate* isolate) {
 	});
 	if (get_stack_limits == NULL) {
 		return "GetCurrentThreadStackLimits is missing (Windows 8 or later is needed)";
+	}
+	std::string policy = check_mitigation_policies();
+	if (!policy.empty()) {
+		return policy;
 	}
 	// Another component converted this thread to a fiber: fibers would share the thread's fiber
 	// with it and could not convert it back at shutdown. Not supported.

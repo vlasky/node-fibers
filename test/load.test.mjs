@@ -128,6 +128,41 @@ describe("loading the package", () => {
 		observed.match(result.stdout, /freebsd-\w+ is not supported/);
 	});
 
+	test("the install script builds from source without npm_config_node_gyp, in a path with spaces and non-ASCII characters", {
+		// A full build: not repeated for every stress setting.
+		skip: process.env.FIBERS_TEST_STRESS_FLAGS
+			? "a build per stress setting"
+			: false,
+		timeout: 600_000,
+	}, () => {
+		const dir = join(tmpDir(), "a dir with spaces, ünïcödé");
+		for (const entry of ["package.json", "binding.gyp", "native", "scripts"]) {
+			cpSync(join(rootDir, entry), join(dir, entry), { recursive: true });
+		}
+		const env = { ...process.env };
+		for (const key of Object.keys(env)) {
+			if (/^npm_/i.test(key)) delete env[key];
+		}
+		const result = spawnSync(
+			process.execPath,
+			[join(dir, "scripts", "install.mjs")],
+			{
+				cwd: dir,
+				env,
+				encoding: "utf8",
+			},
+		);
+		assert.equal(
+			result.status,
+			0,
+			`stdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
+		);
+		assert.ok(
+			existsSync(join(dir, "build", "Release", "fibers.node")),
+			`built\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
+		);
+	});
+
 	// Windows: node.exe never has a symbol table (fibers' table comes from its PDB); see below.
 	test("a stripped node binary throws ERR_FIBER_UNSUPPORTED_NODE", {
 		skip: process.platform === "win32",

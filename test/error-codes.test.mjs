@@ -142,4 +142,74 @@ describe("ERR_FIBER_STACK_ALLOC", () => {
 			"after the fibers finish, a new Fiber.run succeeds",
 		);
 	});
+	// Windows: fault injection (FIBERS_TEST_FAIL, README: Environment variables), since Windows
+	// can't limit a process's address space.
+	const windowsOnly = { skip: process.platform !== "win32" };
+
+	test(
+		"Windows: Fiber.run rejects when no new fiber can be created, and the next succeeds",
+		windowsOnly,
+		async () => {
+			const result = await runChild("fixture-error-codes.mjs", {
+				caseName: "win-fail-create",
+				env: { FIBERS_TEST_FAIL: "create:2" },
+			});
+			assertCleanExit(result, "win-fail-create");
+			const [failure] = result.reports;
+			expectReported(failure, {
+				code: "ERR_FIBER_STACK_ALLOC",
+				name: "RangeError",
+			});
+			assert.equal(failure.first, 3);
+			assert.equal(failure.third, 3);
+			assert.equal(failure.stats.live, 0);
+		},
+	);
+
+	test(
+		"Windows: a released coroutine whose new stack can't be created stays released",
+		windowsOnly,
+		async () => {
+			const result = await runChild("fixture-error-codes.mjs", {
+				caseName: "win-fail-reuse",
+				env: { FIBERS_TEST_FAIL: "create:2" },
+			});
+			assertCleanExit(result, "win-fail-reuse");
+			const [failure] = result.reports;
+			expectReported(failure, {
+				code: "ERR_FIBER_STACK_ALLOC",
+				name: "RangeError",
+			});
+			assert.equal(failure.before.released, 1);
+			assert.equal(
+				failure.between.released,
+				1,
+				"still released after the failure",
+			);
+			assert.equal(failure.value, 3);
+			assert.equal(
+				failure.after.fibersCreated,
+				failure.before.fibersCreated,
+				"the next Fiber.run reused that coroutine",
+			);
+		},
+	);
+
+	test(
+		"Windows: Fiber.run rejects when the thread can't become a fiber",
+		windowsOnly,
+		async () => {
+			const result = await runChild("fixture-error-codes.mjs", {
+				caseName: "win-fail-convert",
+				env: { FIBERS_TEST_FAIL: "convert" },
+			});
+			assertCleanExit(result, "win-fail-convert");
+			const [failure] = result.reports;
+			expectReported(failure, {
+				code: "ERR_FIBER_STACK_ALLOC",
+				name: "RangeError",
+			});
+			assert.equal(failure.stats.live, 0);
+		},
+	);
 });

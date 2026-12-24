@@ -46,6 +46,53 @@ switch (caseName) {
 		break;
 	}
 
+	// Windows, with FIBERS_TEST_FAIL set by the test (fault injection in native/coroutine.cc).
+	case "win-fail-create": {
+		// create:2: the second fiber that needs a new stack fails; the next one gets it.
+		let release;
+		const gate = new Promise((resolve) => {
+			release = resolve;
+		});
+		const first = Fiber.run(() => Fiber.await(gate));
+		const second = await Fiber.run(() => 2).catch((error) => error);
+		const third = Fiber.run(() => Fiber.await(gate));
+		release(3);
+		await report({
+			...errorReport(second),
+			first: await first,
+			third: await third,
+			stats: Fiber.stats(),
+		});
+		break;
+	}
+
+	case "win-fail-reuse": {
+		// create:2 with poolSize 0: the first fiber's stack is released; reusing its coroutine
+		// needs a new stack, which fails once; the coroutine stays released and the next
+		// Fiber.run reuses it.
+		Fiber.setPoolSize(0);
+		await Fiber.run(() => 1);
+		const before = Fiber.stats();
+		const failed = await Fiber.run(() => 2).catch((error) => error);
+		const between = Fiber.stats();
+		const value = await Fiber.run(() => Fiber.await(Promise.resolve(3)));
+		await report({
+			...errorReport(failed),
+			before,
+			between,
+			value,
+			after: Fiber.stats(),
+		});
+		break;
+	}
+
+	case "win-fail-convert": {
+		// convert: the thread can't become a fiber, so no fiber can start.
+		const failed = await Fiber.run(() => 1).catch((error) => error);
+		await report({ ...errorReport(failed), stats: Fiber.stats() });
+		break;
+	}
+
 	default:
 		throw new Error(`unknown case ${caseName}`);
 }

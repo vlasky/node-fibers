@@ -57,4 +57,47 @@ describe("native: released stacks", () => {
 			`samples after the starting fiber's stack was released: ${samples} (${nodes} nodes)`,
 		);
 	});
+	test("a released fiber that used little stack, reused for deep recursion, reaches the same limits", async () => {
+		const result = await runChild(fixture, { caseName: "shallow-deep" });
+		assertCleanExit(result);
+		const [{ fresh, first, second, shallow, after }] = result.reports;
+		assert.ok(shallow.released >= 1, "the shallow fiber's stack was released");
+		assert.equal(after.fibersCreated, shallow.fibersCreated, "reused, not new");
+		for (const reused of [first, second]) {
+			assert.equal(reused.clone, fresh.clone);
+			assert.equal(reused.regexp, fresh.regexp);
+			assert.ok(
+				Math.abs(reused.js - fresh.js) <= fresh.js * 0.05,
+				`recursion depth ${reused.js} on a reused coroutine vs ${fresh.js} on a fresh one`,
+			);
+		}
+	});
+
+	test("Windows: released stacks give their commit charge back", {
+		skip: process.platform !== "win32",
+	}, async () => {
+		const result = await runChild(fixture, {
+			caseName: "memory",
+			flags: ["--expose-gc"],
+			timeout: 120_000,
+		});
+		assertCleanExit(result);
+		const [{ baseline, suspended, released, stats }] = result.reports;
+		const mib = (n) => Math.round(n / 1024 / 1024);
+		assert.equal(
+			stats.released,
+			stats.fibersCreated,
+			"every coroutine released",
+		);
+		// 100 fibers with about 900 KiB of stack each: some 90 MiB while suspended.
+		observed.equal(
+			suspended - baseline > 50 * 1024 * 1024,
+			true,
+			`commit charge grew ${mib(suspended - baseline)} MiB with 100 deep fibers`,
+		);
+		assert.ok(
+			released - baseline < (suspended - baseline) / 2,
+			`after release: ${mib(released)} MiB, suspended ${mib(suspended)} MiB, baseline ${mib(baseline)} MiB`,
+		);
+	});
 });

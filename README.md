@@ -1,7 +1,7 @@
 # @vlasky/fibers
 
-Fibers for **stock Node.js 24 and 26** on **x64 Linux** and **arm64 macOS** (Apple Silicon). Call
-promise-returning code from a plain
+Fibers for **stock Node.js 24 and 26** on **x64 Linux**, **arm64 macOS** (Apple Silicon) and
+**x64 Windows**. Call promise-returning code from a plain
 synchronous function: only the calling fiber waits, while the event loop and every other fiber
 keep running.
 
@@ -28,8 +28,8 @@ The native core is derived from [node-fibers](https://github.com/laverdet/node-f
 longer works on current Node.js. It needs no patched Node: it runs on the official binaries.
 
 This package is a fork of [`@mrwinston/fibers`](https://github.com/mister-winston/node-fibers)
-that adds arm64 macOS, so that Mac developers can run locally the same fibers code their servers
-run on Linux. Changes are offered upstream. The two packages must not be loaded in the same process
+that adds arm64 macOS and x64 Windows, so that Mac and Windows developers can run locally the same
+fibers code their servers run on Linux. Changes are offered upstream. The two packages must not be loaded in the same process
 (on the same JS thread the second throws `ERR_FIBER_ALREADY_LOADED`): an app and its dependencies
 must use one or the other.
 
@@ -55,14 +55,32 @@ must use one or the other.
   install, and load only if their thread-local variables are known (see
   [Upgrading Node.js](#upgrading-nodejs)).
 - **x64 Linux with glibc 2.34 or later** (Debian 12, Ubuntu 22.04, RHEL 9, Amazon Linux 2023,
-  or later), or **arm64 macOS 13.5 or later** (tested on macOS 15). Not Windows, Linux on arm64,
-  musl (Alpine) or Intel Macs (including x64 Node under Rosetta).
-- **An unstripped `node` executable.** The addon reads the binary's symbol table. Official
+  or later), **arm64 macOS 13.5 or later** (tested on macOS 15), or **x64 Windows 10 or later**
+  (tested on Windows Server 2022 and 2025). Not Linux on arm64, musl (Alpine), Intel Macs
+  (including x64 Node under Rosetta) or Windows on arm64 (x64 Node under emulation is untested).
+- **Windows: an official `node.exe` that fibers knows.** `node.exe` has no symbol table, so fibers
+  carries a table of the thread-locals of every official x64 build of Node.js 24 and 26 released
+  before it, generated from the builds' published debug symbols (PDB) and identified by the
+  build's PDB GUID. Any other `node.exe` refuses to load with `ERR_FIBER_UNSUPPORTED_NODE`: a
+  release newer than this version of fibers (see [Upgrading Node.js](#upgrading-nodejs)), a
+  custom or patched build, Electron. `FIBERS_ALLOW_UNKNOWN_TLS` can't admit one. The `node.exe`
+  of an official release's zip, 7z or MSI works, and so does an installer that unpacks one
+  unchanged (version managers were not checked one by one); the `node.exe` that Meteor 3.5.2
+  (Node 24.15.0), 3.6.3 (26.15.0) and 3.6.4 (26.15.1) bundle are official builds. One official
+  file is refused: the standalone `win-x64/node.exe` of Node 26.15.0 is a
+  different build from the `node.exe` in that release's zip, 7z and MSI, and its PDB was never
+  published ([nodejs/build#4591](https://github.com/nodejs/build/issues/4591)); use the zip or the
+  MSI of 26.15.0, or another release.
+- **Linux and macOS: an unstripped `node` executable.** The addon reads the binary's symbol table. Official
   builds, nvm/fnm/Volta downloads and the `node` that Meteor 3.5 and 3.6 bundle have it. Some
   distribution packages strip it, and the addon then refuses to load with
   `ERR_FIBER_UNSUPPORTED_NODE`. On macOS, `strip -x` gives that error too; a full `strip` also
   removes the exports that every native addon needs, so the process crashes when it loads one.
 - **No CET shadow stacks.** A node built with shadow stacks (SHSTK) breaks any stack switching.
+  On Windows the official `node.exe` does not opt in to hardware-enforced stack protection (CET
+  shadow stacks) or Control Flow Guard, so Windows does not enforce them by default; if a policy
+  enforces either on `node.exe`, the addon refuses to load (`ERR_FIBER_UNSUPPORTED_NODE`): it is not
+  tested with them.
 
 ## Install
 
@@ -71,21 +89,26 @@ npm install @vlasky/fibers
 # or: pnpm add @vlasky/fibers / yarn add @vlasky/fibers / meteor npm install @vlasky/fibers
 ```
 
-On Node 24 and 26 the install uses the prebuilt binary and compiles nothing, on Linux and on
-macOS. On other versions it compiles with node-gyp, which needs `g++`, `make` and `python3` on
-Linux, and Xcode's command line tools on macOS (`xcode-select --install`).
+On Node 24 and 26 the install uses the prebuilt binary and compiles nothing, on Linux, macOS and
+Windows. On other versions it compiles with node-gyp, which needs `g++`, `make` and `python3` on
+Linux, Xcode's command line tools on macOS (`xcode-select --install`), and Python and Visual
+Studio's Build Tools with the "Desktop development with C++" workload on Windows. On Windows the
+install builds nothing for a `node.exe` that fibers does not know (see
+[Requirements](#requirements)): no binary could load there.
 
 The build runs from the package's install script. pnpm 10 and Yarn 4 skip dependencies' install
 scripts until you allow them, which matters only on Node versions without a prebuilt binary:
 allow it with `pnpm approve-builds` (or `onlyBuiltDependencies` / `strictDepBuilds` settings), or
 in Yarn with `dependenciesMeta: { "@vlasky/fibers": { built: true } }`.
 
-On macOS a failed build does not fail the install: many apps run fibers only in production on
-Linux, and their developers' Macs need not have a compiler. The install prints a warning, and
+On macOS and Windows a failed build does not fail the install: many apps run fibers only in
+production on Linux, and their developers' machines need not have a compiler. The install prints
+a warning, and
 importing the package throws `ERR_FIBER_NOT_BUILT` until it is built (`npm rebuild
 @vlasky/fibers`).
 
-Fibers only works on x64 Linux and arm64 macOS, but the package installs on every platform. This
+Fibers only works on x64 Linux, arm64 macOS and x64 Windows, but the package installs on every
+platform. This
 lets an app that also runs elsewhere list it as a dependency. On any other platform the install
 succeeds without building anything, and the package does not work there: importing it throws
 `ERR_FIBER_UNSUPPORTED_PLATFORM`.
@@ -221,7 +244,7 @@ process; afterwards it throws `ERR_FIBER_STACK_SIZE_LOCKED`.
 ### `Fiber.setPoolSize(count: number): void`
 
 How many finished fibers keep their stack memory for fast reuse. Default: 120. Finished fibers
-beyond that release their stack's pages back to the OS. Set per JS thread; a worker starts with
+beyond that release their stack's pages back to the OS (on Windows, the whole stack). Set per JS thread; a worker starts with
 the value of the thread that created it.
 
 ### `Fiber.setRefusedAwaitHandler(handler?: (reason, refusal) => unknown): void`
@@ -292,11 +315,11 @@ error shows the async callers of `Fiber.run`), and the load-time codes, which ar
 | `ERR_FIBER_REQUIRE_IN_PROGRESS`       | `require()`                       | another fiber is still evaluating that module (see [Modules with top-level await](#modules-with-top-level-await)) |
 | `ERR_FIBER_AWAIT_OUTSIDE_FIBER`       | `Fiber.await`, wrapped functions  | called outside `Fiber.run`                                                   |
 | `ERR_FIBER_STACK_SIZE_LOCKED`         | `Fiber.setStackSize`              | called after the first `Fiber.run` in the process                            |
-| `ERR_FIBER_STACK_ALLOC`               | `Fiber.run` (`RangeError`)        | no memory could be mapped for a fiber stack                                  |
+| `ERR_FIBER_STACK_ALLOC`               | `Fiber.run` (`RangeError`)        | no memory could be mapped for a fiber stack (Windows: or the thread could not become a fiber) |
 | `ERR_FIBER_ALREADY_LOADED`            | `import` / `require`              | another copy of the package is already loaded in this process                |
-| `ERR_FIBER_UNSUPPORTED_PLATFORM`      | `import` / `require`              | not x64 Linux or arm64 macOS                                                 |
+| `ERR_FIBER_UNSUPPORTED_PLATFORM`      | `import` / `require`              | not x64 Linux, arm64 macOS or x64 Windows                                    |
 | `ERR_FIBER_NOT_BUILT`                 | `import` / `require`              | no native binary: no prebuilt one for this Node, and the install's build failed (see [Install](#install)) |
-| `ERR_FIBER_UNSUPPORTED_NODE`          | `import` / `require`              | this `node` binary can't be used: stripped, unknown thread-locals, or an unexpected layout; the message says which |
+| `ERR_FIBER_UNSUPPORTED_NODE`          | `import` / `require`              | this `node` binary can't be used: stripped, unknown thread-locals, an unexpected layout, or (Windows) a `node.exe` build fibers does not know; the message says which |
 
 Errors for invalid arguments (`TypeError`, `RangeError`) have no code.
 
@@ -308,12 +331,24 @@ Errors for invalid arguments (`TypeError`, `RangeError`) have no code.
 - **Memory per fiber.** Each live fiber reserves 2 MiB of virtual memory and 2 memory mappings.
   On Linux, with the default `vm.max_map_count` (65530), about 30,000 fibers can be suspended at
   once. macOS has no such limit: over 100,000 suspended fibers were tested. There is no
-  concurrency cap; beyond that, `Fiber.run` rejects with a `RangeError`.
-- **Stacks keep their address.** Beyond `poolSize`, finished fibers release their memory (RSS
-  and commit charge go back), but their address range and mappings stay until the thread ends,
-  so the mapping count stays at its peak. About 15 KB per peak-concurrent fiber also stays
-  inside V8. Stacks are kept because V8 stores per-thread data, including the stack limit, for
-  each fiber; moving a stack would require discarding that data, which breaks the CPU profiler.
+  concurrency cap; beyond that, `Fiber.run` rejects with a `RangeError`. Windows has no mapping
+  limit, but no overcommit either: the stack pages a suspended fiber has used count against the
+  system's commit limit (a new fiber commits 16 KiB, and its stack grows as it is used).
+- **Linux and macOS: stacks keep their address.** Beyond `poolSize`, finished fibers release
+  their memory (RSS and commit charge go back), but their address range and mappings stay until
+  the thread ends, so the mapping count stays at its peak. About 15 KB per peak-concurrent fiber
+  also stays inside V8. Stacks are kept because V8 stores per-thread data, including the stack
+  limit, for each fiber; moving a stack would require discarding that data, which breaks the CPU
+  profiler. On Windows a released fiber's stack is freed completely (address range and
+  fiber-local storage too), and a fiber reusing it gets a new stack; V8's per-thread data stays,
+  and its stack limit is replaced before the fiber runs any JS.
+- **Windows: fiber-local storage is per fiber.** Each fiber is a Windows fiber, and Windows keeps
+  fiber-local storage (`FlsAlloc`) per fiber, while thread-local storage (`thread_local`,
+  `TlsAlloc`) stays per thread. Native addons that keep per-thread state in fiber-local storage
+  see a separate copy in each fiber, and the C runtime keeps some per-thread data (`errno`,
+  `strtok` state) there, allocated once per fiber that uses it and freed with the fiber's stack.
+  The thread becomes a fiber at its first `Fiber.run` and is converted back when its environment
+  shuts down; a thread that something else already converted refuses to load the addon.
 - **Process exit.** Suspended fibers end without running their `finally` blocks.
 - **CPU profiles** don't include samples taken while a fiber runs.
 - **Wasm code memory is not reclaimed.** The addon turns on `--no-wasm-code-gc`, because V8
@@ -339,7 +374,9 @@ Errors for invalid arguments (`TypeError`, `RangeError`) have no code.
 - **Very large worker stacks.** In a worker created with `resourceLimits.stackSizeMb` above 4096
   (macOS) or 65536 (Linux), a garbage collection or a throw deeper than that, after a fiber has
   run in the worker, aborts the process (`Check failed: IsOnCentralStack()`) instead of throwing a
-  `RangeError`.
+  `RangeError`. Windows has no such limit: the size is derived from each thread's own stack. A
+  stack too low in the address space for V8's check (within that size of address 0) makes
+  `Fiber.run` reject with `ERR_FIBER_STACK_ALLOC` instead.
 - **macOS: thread-local sizes.** Mach-O symbols carry no sizes, so on macOS the addon can't
   notice that a new V8 widened one of the thread-locals it swaps (Linux refuses to load then).
   This is one more reason to test a Node.js upgrade (see below).
@@ -356,7 +393,15 @@ refusing to load: this node binary has thread-local variables that fibers does n
 ```
 
 It needs a new release of this package that classifies them; test a Node.js upgrade before
-deploying it. `node -e "import('@vlasky/fibers').then(m => console.log(m.Fiber._tlsLayout()))"`
+deploying it.
+
+On Windows every new Node.js release, even a patch release without new thread-locals, needs a
+release of this package whose table includes its `node.exe` (see
+[Requirements](#requirements)); until then the addon refuses to load with a message that says
+the build is unknown. A daily job generates the table entries of new official releases from
+their published PDBs, tests them, and proposes the update for review; expect a lag of a few days
+after a Node.js release, longer if the release adds a thread-local. Keep Windows machines on a
+Node.js version this package lists (`native/win-tls/` in the package) until it is updated. `node -e "import('@vlasky/fibers').then(m => console.log(m.Fiber._tlsLayout()))"`
 prints how the running binary's thread-locals are handled.
 
 ## Environment variables
@@ -366,11 +411,13 @@ prints how the running binary's thread-locals are handled.
 | `FIBERS_WASM_CODE_GC=1`      | Keeps V8's wasm code GC on. Reclaims wasm code memory, but `fetch()` while fibers are suspended then aborts the process. |
 | `FIBERS_ALLOW_UNKNOWN_TLS=1` | Loads despite unknown thread-locals. For diagnosis only; never in production.                                          |
 | `FIBERS_NO_CHECKS=1`         | Skips the safety checks done at every switch.                                                                          |
+| `FIBERS_TEST_FAIL`           | Windows, tests only: `convert` or `create:N` makes converting the thread to a fiber, or the N-th fiber creation, fail. |
 
 ## How it works
 
 Every fiber runs on the JS thread's own OS thread, on its own stack (from
-[libcoro](http://software.schmorp.de/pkg/libcoro.html), as in node-fibers). Switching fibers
+[libcoro](http://software.schmorp.de/pkg/libcoro.html), as in node-fibers; on Windows a Windows
+fiber, `CreateFiberEx` / `SwitchToFiber`, which keeps the thread's stack bounds in step). Switching fibers
 releases V8 with `v8::Unlocker` and re-acquires it with `v8::Locker`, so V8 treats each fiber as
 a separate thread.
 
@@ -381,7 +428,12 @@ and saves and restores the per-fiber ones at every switch. On Linux it reads the
 table, and a variable's address is a fixed offset from the thread pointer. On macOS it reads the
 main image's Mach-O symbol table in memory; addresses come from each variable's TLV descriptor
 (dyld's per-thread block) and sizes from the template symbols (`$tlv$init`), since Mach-O symbols
-carry none. Either way, loading is refused if a variable is unknown or the layout is unexpected:
+carry none. On Windows `node.exe` has no symbol table: the names, offsets and sizes come from a
+table compiled into the addon (`native/win_tls_table.h`), generated from the official builds'
+PDBs by `scripts/win-tls-from-pdb.mjs` and keyed by the PDB GUID and age in `node.exe`, checked
+against the size of its TLS template; addresses are offsets in `node.exe`'s TLS block, the same
+for every fiber of a thread. Either way, loading is refused if a variable is unknown or the
+layout is unexpected:
 
 | class                   | variables                                                                                                                         | at a switch                          |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
@@ -404,6 +456,8 @@ Other details:
 | `native/coroutine.{h,cc}` | coroutines on libcoro stacks: pool, `transfer`, `finish`                         |
 | `native/fibers.cc`        | the native core: `start`, `suspend`, `resume`, Node/V8 integration               |
 | `native/tls.{h,cc}`       | finds, checks and swaps V8's thread-locals; cites the V8 source behind each rule |
+| `native/win-tls/`         | the thread-local layout of each official Windows `node.exe`, from its PDB        |
+| `native/win_tls_table.h`  | generated from `native/win-tls/` (`scripts/win-tls-table.mjs`)                   |
 | `src/`                    | the `Fiber` API on top of the native core, and the vm/JSPI/`require` guards      |
 
 ## Performance
@@ -423,7 +477,8 @@ The cost of a switch does not grow with the number of suspended fibers.
 
 ## Development
 
-Needs pnpm, and `g++`, `make` and `python3` on Linux or Xcode's command line tools on macOS.
+Needs pnpm, and `g++`, `make` and `python3` on Linux, Xcode's command line tools on macOS, or
+Python and Visual Studio's Build Tools (Desktop development with C++) on Windows.
 
 ```sh
 pnpm install
@@ -444,13 +499,30 @@ starts `test/fixture-<subject>.mjs`, which sends its results back with `report()
 `readme.test.mjs` checks that every error code in the source is in this README and tested, and
 that every API heading has a test.
 
-CI (GitHub Actions, `.github/workflows/ci.yml`) runs the suite on Node 24 and 26 on x64 Linux and
-arm64 macOS for every push and pull request, and the stress pass on `v*` tags. GitHub's hosted
+CI (GitHub Actions, `.github/workflows/ci.yml`) runs the suite on Node 24 and 26 on x64 Linux, x64
+Windows and arm64 macOS for every push and pull request, and the stress pass on `v*` tags. Windows
+uses the newest Node 24 and 26 releases in the thread-local table, not the newest releases (a
+release not in the table would fail every run). On `v*` tags the Windows prebuilt binary of each
+ABI is also loaded by every `node.exe` in the table (the full suite with the newest of each major
+and one of each distinct layout), and the packed tarball is installed and tested from the
+installed package. GitHub's hosted
 macOS runners are often unavailable, so on branches and pull requests macOS is a separate,
 best-effort check (`.github/workflows/macos.yml`), and on `v*` tags the macOS jobs run on a
 maintainer's self-hosted Mac (label `fibers-release`), which pull requests never reach. It builds the
-prebuilt binaries on Ubuntu 22.04 and macOS, and `scripts/check-prebuilds.mjs` fails the run if
-they need a newer glibc, libstdc++ or macOS than [Requirements](#requirements) names. Pushing a
+prebuilt binaries on Ubuntu 22.04, macOS and Windows Server 2022, and `scripts/check-prebuilds.mjs`
+fails the run if they need a newer glibc, libstdc++, macOS or Windows than
+[Requirements](#requirements) names, or (Windows) import anything beyond `kernel32.dll` and the
+delay-loaded `node.exe`.
+
+The Windows table: `scripts/win-tls-from-pdb.mjs --version vX.Y.Z` downloads a release's zip,
+`node_pdb.zip` (or `node_pdb.7z`) and standalone `node.exe`, checks each against the release's
+`SHASUMS256.txt`, and writes `native/win-tls/vX.Y.Z.json`; it needs `llvm-pdbutil`, and stops on
+anything it can't account for (unparsed output, an unresolvable size, bytes of the TLS template
+that no record names and no reviewed rule explains). `scripts/win-tls-table.mjs` then regenerates
+`native/win_tls_table.h`. `.github/workflows/win-tls.yml` regenerates every committed entry when
+the generator or the data change (CI compares, never overwrites), and runs the daily update: new
+releases are generated, tested on Windows and proposed as a pull request from the branch
+`win-tls/update`; a failure opens an issue with the logs. Pushing a
 `v*` tag that matches `package.json`'s version stages the release on npm through trusted
 publishing, with provenance; it becomes public once a maintainer approves it
 (`npm stage approve`).

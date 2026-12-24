@@ -65,7 +65,7 @@ const supported =
 if (!supported) {
 	throw codedError(
 		new Error(
-			`fibers supports x64 Linux (glibc) and arm64 macOS only (this is ${process.platform}-${process.arch}${musl ? " with musl" : ""})`,
+			`fibers supports x64 Linux (glibc), arm64 macOS and x64 Windows only (this is ${process.platform}-${process.arch}${musl ? " with musl" : ""})`,
 		),
 		"ERR_FIBER_UNSUPPORTED_PLATFORM",
 	);
@@ -89,8 +89,8 @@ const built = joinPath(
 );
 
 if (!existsSync(prebuilt) && !existsSync(built)) {
-	// No prebuilt binary for this Node, and none built: the install's build failed (on macOS the
-	// install still succeeds then, see scripts/install.mjs), the install script did not run
+	// No prebuilt binary for this Node, and none built: the install's build failed (on macOS and
+	// Windows the install still succeeds then, see scripts/install.mjs), the install script did not run
 	// (pnpm and Yarn skip unapproved build scripts, --ignore-scripts), or Node changed since.
 	throw codedError(
 		new Error(
@@ -100,7 +100,9 @@ if (!existsSync(prebuilt) && !existsSync(built)) {
 				"ran under another Node version). Build it with npm rebuild @vlasky/fibers (Meteor: " +
 				"meteor npm rebuild @vlasky/fibers; pnpm: pnpm approve-builds, then pnpm rebuild; " +
 				"Yarn: dependenciesMeta built: true). It " +
-				"needs a C++ toolchain: on macOS xcode-select --install, on Linux g++, make, python3.",
+				"needs a C++ toolchain: on macOS xcode-select --install, on Linux g++, make, " +
+				"python3, on Windows Python and Visual Studio Build Tools with the Desktop " +
+				"development with C++ workload.",
 		),
 		"ERR_FIBER_NOT_BUILT",
 	);

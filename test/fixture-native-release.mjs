@@ -6,6 +6,12 @@
 //   ids             default pool: 20 rounds of 500 fibers create at most 1000 coroutines
 //   profile         poolSize 0: a CPU profile started inside a fiber whose stack is then
 //                   released keeps sampling while other fibers reuse that coroutine
+//   shallow-deep    poolSize 0: a fiber that used almost no stack is released, then its
+//                   coroutine runs deep JS recursion, deep C++ recursion (structuredClone) and a
+//                   regexp to their limits, twice
+//   memory          Windows: commit charge of 100 fibers with deep stacks, while suspended and
+//                   after their stacks were released
+import { execFileSync } from "node:child_process";
 import inspector from "node:inspector/promises";
 import { caseName, report, sleep } from "./report.mjs";
 
@@ -74,4 +80,68 @@ if (caseName === "reuse-released") {
 		samples: profile.samples.length,
 		nodes: profile.nodes.length,
 	});
+} else if (caseName === "shallow-deep") {
+	Fiber.setPoolSize(0);
+	const deepWork = () => {
+		const js = depth();
+		// structuredClone serialises recursively in C++, with a stack check of its own.
+		let nested = {};
+		for (let i = 0; i < 200_000; i++) nested = { nested };
+		let clone;
+		try {
+			structuredClone(nested);
+			clone = "ok";
+		} catch (error) {
+			clone = error.name;
+		}
+		const regexp = /^(a|ab)*c$/.test(`${"ab".repeat(20_000)}c`);
+		return { js, clone, regexp };
+	};
+	const fresh = await Fiber.run(deepWork);
+	await Fiber.run(() => 1);
+	const shallow = Fiber.stats();
+	const first = await Fiber.run(deepWork);
+	const second = await Fiber.run(deepWork);
+	await report({ fresh, first, second, shallow, after: Fiber.stats() });
+} else if (caseName === "memory") {
+	// PrivateMemorySize64: the process's commit charge (private bytes).
+	const committed = () =>
+		Number(
+			execFileSync(
+				"powershell.exe",
+				[
+					"-NoProfile",
+					"-Command",
+					`(Get-Process -Id ${process.pid}).PrivateMemorySize64`,
+				],
+				{ encoding: "utf8" },
+			).trim(),
+		);
+	Fiber.setPoolSize(0);
+	// About 900 KiB of each fiber's stack.
+	const deep = (n) => (n === 0 ? 0 : 1 + deep(n - 1));
+	await Fiber.run(() => deep(1000));
+	globalThis.gc?.();
+	const baseline = committed();
+	let release;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	const fibers = Array.from({ length: 100 }, () =>
+		Fiber.run(() => {
+			let d = 0;
+			try {
+				d = deep(9000);
+			} catch {}
+			Fiber.await(gate);
+			return d;
+		}),
+	);
+	await sleep(50);
+	const suspended = committed();
+	release();
+	await Promise.all(fibers);
+	globalThis.gc?.();
+	const released = committed();
+	await report({ baseline, suspended, released, stats: Fiber.stats() });
 }

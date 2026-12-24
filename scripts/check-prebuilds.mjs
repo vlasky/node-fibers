@@ -4,6 +4,10 @@
 //   libstdc++ (objdump -T, binutils);
 // - darwin-*: an arm64 Mach-O whose minimum macOS version (LC_BUILD_VERSION) is not newer than
 //   the README's (read here, so this runs on any OS).
+// - win32-*: an x64 PE32+ DLL that needs no newer Windows than the README's (subsystem and OS
+//   version), imports only the reviewed system DLLs below (so the C runtime is linked in
+//   statically: no Visual C++ Redistributable), and loads node.exe's exports with delay-load
+//   imports (node-gyp's delay-load hook resolves them to the running node.exe). Read here too.
 // What a binary needs depends on the image or SDK it was built with, so a newer build machine
 // raises it without a change in this repository. CI runs this before it packs the tarball.
 //   node scripts/check-prebuilds.mjs            the binaries in prebuilds/
@@ -13,6 +17,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { imports, parsePe } from "./pe.mjs";
 
 // glibc 2.34 and the libstdc++ of GCC 11: Debian 12, Ubuntu 22.04, RHEL 9, Amazon Linux 2023.
 const newestAllowed = { GLIBC: "2.34", GLIBCXX: "3.4.29", CXXABI: "1.3.13" };
@@ -20,9 +25,19 @@ const newestAllowed = { GLIBC: "2.34", GLIBCXX: "3.4.29", CXXABI: "1.3.13" };
 // macOS 13.5: the oldest macOS that Node 24 and 26 support.
 const newestMacosAllowed = "13.5";
 
-// What a release ships: both targets, Node 24 (ABI 137) and Node 26 (ABI 147).
-const releaseSet = ["darwin-arm64", "linux-x64"].flatMap((target) =>
-	["137", "147"].map((abi) => path.join(target, `node-${abi}`, "fibers.node")),
+// Windows 10: the oldest Windows that Node 24 and 26 support.
+const newestWindowsAllowed = "10.0";
+// What the Windows binary may import (case-insensitive): the C runtime is static, so no
+// vcruntime*.dll, msvcp*.dll, ucrtbase.dll or api-ms-win-crt-*.dll.
+const windowsImports = ["kernel32.dll"];
+const windowsDelayImports = ["node.exe"];
+
+// What a release ships: three targets, Node 24 (ABI 137) and Node 26 (ABI 147).
+const releaseSet = ["darwin-arm64", "linux-x64", "win32-x64"].flatMap(
+	(target) =>
+		["137", "147"].map((abi) =>
+			path.join(target, `node-${abi}`, "fibers.node"),
+		),
 );
 
 const root = path.join(import.meta.dirname, "..");
@@ -136,8 +151,73 @@ function macosMinimum(binary) {
 	return { error: "no macOS LC_BUILD_VERSION load command" };
 }
 
+/** Problems of a Windows binary: an empty list if it passes. */
+function windowsProblems(binary) {
+	let img;
+	try {
+		img = parsePe(fs.readFileSync(binary));
+	} catch (error) {
+		return [error.message];
+	}
+	const problems = [];
+	const IMAGE_FILE_DLL = 0x2000;
+	if ((img.characteristics & IMAGE_FILE_DLL) === 0) problems.push("not a DLL");
+	const { header } = img;
+	for (const [what, major, minor] of [
+		["subsystem", header.majorSubsystemVersion, header.minorSubsystemVersion],
+		[
+			"OS",
+			header.majorOperatingSystemVersion,
+			header.minorOperatingSystemVersion,
+		],
+	]) {
+		if (isNewer(`${major}.${minor}`, newestWindowsAllowed)) {
+			problems.push(
+				`needs Windows ${major}.${minor} (${what} version), newer than the README's Requirements allow (${newestWindowsAllowed})`,
+			);
+		}
+	}
+	let found;
+	try {
+		found = imports(img);
+	} catch (error) {
+		return [...problems, error.message];
+	}
+	const unexpected = (list, allowed) =>
+		list.filter((dll) => !allowed.includes(dll.toLowerCase()));
+	const extra = unexpected(found.normal, windowsImports);
+	if (extra.length > 0) {
+		problems.push(
+			`imports ${extra.join(", ")} (only ${windowsImports.join(", ")} are expected; a C runtime DLL means the runtime is not linked statically)`,
+		);
+	}
+	const extraDelay = unexpected(found.delay, windowsDelayImports);
+	if (extraDelay.length > 0) {
+		problems.push(
+			`delay-loads ${extraDelay.join(", ")} (only ${windowsDelayImports.join(", ")})`,
+		);
+	}
+	if (!found.delay.some((dll) => dll.toLowerCase() === "node.exe")) {
+		problems.push("does not delay-load node.exe (node-gyp's delay-load hook)");
+	}
+	return problems;
+}
+
 for (const binary of binaries) {
 	const name = path.relative(root, binary);
+
+	if (name.includes(`${path.sep}win32-`)) {
+		const problems = windowsProblems(binary);
+		if (problems.length > 0) {
+			failed = true;
+			for (const problem of problems) {
+				console.error(`check-prebuilds: ${name}: ${problem}`);
+			}
+		} else {
+			console.log(`check-prebuilds: ${name} ok`);
+		}
+		continue;
+	}
 
 	if (name.includes(`${path.sep}darwin-`)) {
 		const { version, error } = macosMinimum(binary);

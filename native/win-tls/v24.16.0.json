@@ -189,9 +189,9 @@
 		{
 			"offset": 376,
 			"size": 4,
-			"name": "abseil!raw_hash_set::(unnamed)",
+			"name": "guard variable for abseil!raw_hash_set::seed",
 			"module": "abseil!raw_hash_set",
-			"origin": "unnamed"
+			"origin": "guard"
 		},
 		{
 			"offset": 384,
