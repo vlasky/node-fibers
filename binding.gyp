@@ -16,13 +16,18 @@
         'msvs_settings': {
           'VCCLCompilerTool': {
             'AdditionalOptions': ['/std:c++20', '/W3'],
-            # Node's common.gypi passes its own PGO profile to addons when node was built with
-            # one (enable_pgo_use, e.g. Node 24.24.0): a clang flag that cl ignores, unquoted, so
-            # a build directory with spaces in its path splits it into source file names.
-            'AdditionalOptions!': ['-fprofile-use=$(SolutionDir)node.profdata'],
+            # Node's common.gypi passes the clang-cl/lld flags node itself was built with to
+            # addons when its config enables them (PGO in 24.24.0, LTO in 26.3.1): MSVC rejects
+            # /opt:lldltojobs (fatal), ignores -flto, and an unquoted profile path with spaces
+            # splits into source file names. Drop them all.
+            'AdditionalOptions/': [['exclude', '^-flto'], ['exclude', '^-fprofile-use']],
+          },
+          'VCLibrarianTool': {
+            'AdditionalOptions/': [['exclude', '^-flto']],
           },
           'VCLinkerTool': {
-            'AdditionalOptions!': ['-fprofile-use=$(SolutionDir)node.profdata'],
+            'AdditionalOptions/': [['exclude', '^-flto'], ['exclude', '^/opt:lldltojobs='],
+                                   ['exclude', '^-fprofile-use']],
           },
         },
       }],
