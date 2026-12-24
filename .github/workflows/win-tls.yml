@@ -78,11 +78,6 @@ jobs:
           else
             check='[]'
           fi
-          # TEMPORARY (to be reverted): exercise the update path's test job on feature/windows.
-          if [ "${GITHUB_EVENT_NAME}" = push ] && [ "${GITHUB_REF}" = refs/heads/feature/windows ]; then
-            check='[]'
-            VERSIONS="26.15.1"
-          fi
           if [ -n "${VERSIONS:-}" ]; then
             new="$(node -e 'const v = process.argv[1].trim().split(/\s+/); for (const x of v) if (!/^\d+\.\d+\.\d+$/.test(x)) throw new Error("bad version " + x); console.log(JSON.stringify(v))' "$VERSIONS")"
           else
@@ -168,7 +163,7 @@ jobs:
   test:
     # The addon built with the new layouts, against each new node.exe.
     needs: [plan, extract]
-    if: (github.event_name != 'push' || github.ref == 'refs/heads/feature/windows') && needs.plan.outputs.new != '[]'
+    if: github.event_name != 'push' && needs.plan.outputs.new != '[]'
     strategy:
       fail-fast: false
       matrix:
