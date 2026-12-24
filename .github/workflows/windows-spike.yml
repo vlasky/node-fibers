@@ -36,8 +36,22 @@ jobs:
           Get-Command llvm-pdbutil -ErrorAction SilentlyContinue | Format-List
           if (Test-Path "C:\Program Files\LLVM\bin\llvm-pdbutil.exe") { "llvm-pdbutil present in LLVM" } else { "no llvm-pdbutil in C:\Program Files\LLVM\bin" }
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      # Regenerate the thread-local table of this node.exe from its PDB and compare it with
+      # the committed one (the build then uses the regenerated table).
+      - name: Thread-local table from the PDB
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Program Files\LLVM\bin;" + $env:PATH
+          node scripts/win-tls-from-pdb.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node scripts/win-tls-table.mjs
+          git diff --stat
+          git diff --exit-code -- native
       - run: pnpm run build
       - name: Smoke
         run: node --expose-gc scripts/win-smoke.cjs
       - name: Test
         run: node --expose-gc --test --test-reporter=spec "test/*.test.mjs"
+      - name: Stress
+        run: node scripts/test-stress.mjs

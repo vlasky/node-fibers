@@ -32,6 +32,35 @@ const sleep = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 	});
 	console.log("recursion depth in a fiber:", depth);
 	console.log("stats", Fiber.stats());
+
+	// Released stacks give their memory back: 100 fibers each touch ~800 KiB of stack and wait;
+	// with a pool size of 0 every finished fiber's stack is released.
+	Fiber.setPoolSize(0);
+	const mb = () => Math.round(process.memoryUsage().rss / 2 ** 20);
+	const before = mb();
+	let release;
+	const gate = new Promise((r) => {
+		release = r;
+	});
+	let peak = 0;
+	const deep = (n) => (n === 0 ? Fiber.await(gate) : deep(n - 1) + 0);
+	const runs = Array.from({ length: 100 }, () => Fiber.run(() => deep(6000)));
+	await sleep(200);
+	peak = mb();
+	release(1);
+	await Promise.all(runs);
+	await sleep(50);
+	console.log(
+		`rss MiB: before ${before}, 100 deep fibers parked ${peak}, after release ${mb()}`,
+		Fiber.stats(),
+	);
+	// Reused released stacks still work and recurse as deep.
+	const again = await Promise.all(
+		Array.from({ length: 100 }, () => Fiber.run(() => deep(6000))).concat([
+			sleep(100).then(() => release(1)),
+		]),
+	);
+	console.log("reused released stacks:", again.length - 1, Fiber.stats());
 	console.log("smoke ok");
 })().catch((e) => {
 	console.error(e);
