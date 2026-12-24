@@ -321,14 +321,15 @@ jobs:
           path: prebuilds/
           merge-multiple: true
       # cleanup.test.mjs "after a refused await" finds the refused promise still reachable after
-      # GC in some runs on Node 24.16 to 24.21, also on Linux (24.17.0: 4 of 10 runs) and never in
-      # a standalone reproduction (0 of 200), on 24.22 and later or on Node 26: skipped there.
+      # GC in some runs on Node 24 releases before 24.22 (seen on 24.12.0, 24.14.1, 24.16.0 to
+      # 24.21.0), also on Linux (24.17.0: 4 of 10 runs), never in a standalone reproduction (0 of
+      # 200 per version), on 24.22 and later or on Node 26: skipped on those older releases.
       - id: skip
         shell: bash
         env:
           V: ${{ matrix.node }}
         run: |
-          if [[ "$V" =~ ^24\.(1[6-9]|2[01])\. ]]; then
+          if [[ "$V" =~ ^24\.([0-9]|1[0-9]|2[01])\. ]]; then
             echo "pattern=after a refused await" >> "$GITHUB_OUTPUT"
           fi
       - name: The suite
