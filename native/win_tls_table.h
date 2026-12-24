@@ -32,6 +32,7 @@ struct Refused {
   const char* version;
   const char* guid;
   uint32_t age;
+  const char* reason;
 };
 
 const TlsEntry kLayout0[] = {
@@ -755,7 +756,7 @@ const Build kBuilds[] = {
 };
 
 const Refused kRefused[] = {
-    {"v26.15.0", "E9E83BBE-E21F-E915-4C4C-44205044422E", 1},
+    {"v26.15.0", "E9E83BBE-E21F-E915-4C4C-44205044422E", 1, "the standalone win-x64/node.exe of Node v26.15.0, a different build from the node.exe in that release's zip, 7z and MSI, whose PDB was never published (nodejs/build#4591)"},
 };
 
 }  // namespace win

@@ -33,34 +33,90 @@ const files = fs
 if (files.length === 0) fail("no native/win-tls/v*.json");
 
 const GUID = /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/;
+// Names go into C string literals: printable ASCII without quotes, backslashes or "??" (trigraphs).
+const NAME = /^[\x20-\x7e]+$/;
+const u32 = (n) => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+// Why an official standalone node.exe has no published PDB, where it is known.
+const REFUSED_WHY = {
+	"v26.15.0": "nodejs/build#4591",
+};
 const builds = [];
 const refused = [];
 const seen = new Map();
 for (const f of files) {
-	const b = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+	let b;
+	try {
+		b = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+	} catch (error) {
+		fail(`${f}: ${error.message}`);
+	}
+	if (b === null || typeof b !== "object") fail(`${f}: not an object`);
 	if (`${b.version}.json` !== f) fail(`${f}: version ${b.version}`);
-	if (!GUID.test(b.guid) || !(b.age >= 1)) fail(`${f}: bad GUID or age`);
-	if (b.rawSize + b.zeroFill !== b.templateSize)
-		fail(`${f}: bad template size`);
+	if (typeof b.guid !== "string" || !GUID.test(b.guid)) fail(`${f}: bad guid`);
+	for (const field of ["age", "templateSize", "rawSize", "zeroFill"]) {
+		if (!u32(b[field]))
+			fail(`${f}: ${field} must be a 32-bit unsigned integer`);
+	}
+	if (b.age < 1) fail(`${f}: bad age`);
+	if (b.rawSize + b.zeroFill !== b.templateSize) {
+		fail(`${f}: rawSize + zeroFill is not templateSize`);
+	}
+	if (!Array.isArray(b.vars) || b.vars.length === 0) fail(`${f}: no vars`);
 	const key = `${b.guid}/${b.age}`;
 	if (seen.has(key)) fail(`${f}: same build as ${seen.get(key)}`);
 	seen.set(key, b.version);
 	let end = 0;
 	for (const v of b.vars) {
-		if (!(v.size > 0) || v.offset < end || typeof v.name !== "string") {
-			fail(`${f}: bad or overlapping entry ${JSON.stringify(v)}`);
+		if (
+			v === null ||
+			typeof v !== "object" ||
+			!u32(v.offset) ||
+			!u32(v.size) ||
+			v.size === 0 ||
+			typeof v.name !== "string"
+		) {
+			fail(`${f}: bad entry ${JSON.stringify(v)}`);
 		}
-		if (/["\\\n]/.test(v.name)) fail(`${f}: unexpected character in ${v.name}`);
+		if (!NAME.test(v.name) || /["\\]|\?\?/.test(v.name)) {
+			fail(`${f}: unexpected character in ${JSON.stringify(v.name)}`);
+		}
+		if (v.offset < end) fail(`${f}: overlapping entry ${v.name}`);
+		// Only the CRT's _tls_end marker (1 byte) may sit just past the template.
+		const endMarker =
+			v.name === "libcmt!tlssup::(unnamed)" &&
+			v.offset === b.templateSize &&
+			v.size === 1;
+		if (v.offset + v.size > b.templateSize && !endMarker) {
+			fail(`${f}: ${v.name} lies outside the TLS template`);
+		}
 		end = v.offset + v.size;
 	}
 	builds.push(b);
-	if (b.standalone && !b.standalone.sameBuild) {
-		if (!GUID.test(b.standalone.guid)) fail(`${f}: bad standalone GUID`);
+	if (b.standalone !== undefined && b.standalone.sameBuild !== true) {
+		const sa = b.standalone;
+		if (
+			typeof sa.guid !== "string" ||
+			!GUID.test(sa.guid) ||
+			!u32(sa.age) ||
+			sa.age < 1 ||
+			sa.sameBuild !== false
+		) {
+			fail(`${f}: bad standalone entry`);
+		}
 		refused.push({
 			version: b.version,
-			guid: b.standalone.guid,
-			age: b.standalone.age,
+			guid: sa.guid,
+			age: sa.age,
+			reason:
+				`the standalone win-x64/node.exe of Node ${b.version}, a different build from the ` +
+				"node.exe in that release's zip, 7z and MSI, whose PDB was never published" +
+				(REFUSED_WHY[b.version] ? ` (${REFUSED_WHY[b.version]})` : ""),
 		});
+	}
+}
+for (const r of refused) {
+	if (seen.has(`${r.guid}/${r.age}`)) {
+		fail(`${r.version}: refused build ${r.guid} is also an admitted build`);
 	}
 }
 
@@ -112,6 +168,7 @@ struct Refused {
   const char* version;
   const char* guid;
   uint32_t age;
+  const char* reason;
 };
 
 `;
@@ -120,10 +177,13 @@ for (const [body, id] of layouts) {
 }
 text += `const Build kBuilds[] = {\n${rows.join("")}};\n\n`;
 text += `const Refused kRefused[] = {\n${refused
-	.map((r) => `    {"${r.version}", "${r.guid}", ${r.age}},\n`)
+	.map(
+		(r) =>
+			`    {"${r.version}", "${r.guid}", ${r.age}, ${JSON.stringify(r.reason)}},\n`,
+	)
 	.join(
 		"",
-	)}${refused.length === 0 ? "    {nullptr, nullptr, 0},\n" : ""}};\n\n`;
+	)}${refused.length === 0 ? "    {nullptr, nullptr, 0, nullptr},\n" : ""}};\n\n`;
 text += "}  // namespace win\n}  // namespace fibers\n";
 
 if (process.argv.includes("--check")) {

@@ -167,7 +167,7 @@ const Rule kRules[] = {
      TlsRole::kNone, "init guard"},
     {"libnode!environment::builtin_loader", TlsClass::kLeave, TlsRole::kNone,
      "node::InitializePrimordials()::builtin_loader: per thread BuiltinLoader "
-     "cache (Node 24.0 to 24.3)"},
+     "cache (Node 24 releases whose node library was not built with LTO)"},
     {"guard variable for libnode!environment::builtin_loader", TlsClass::kLeave,
      TlsRole::kNone, "init guard"},
     {"node_base!environment::builtin_loader", TlsClass::kLeave, TlsRole::kNone,
@@ -334,14 +334,10 @@ TlsLayout DiscoverTls() {
 
   for (const win::Refused& r : win::kRefused) {
     if (r.guid != nullptr && strcmp(r.guid, guid) == 0 && r.age == age) {
-      char m[512];
-      snprintf(m, sizeof m,
-               "this node.exe (PDB GUID %s, age %u) is the standalone win-x64/node.exe of "
-               "Node %s, a different build from the node.exe in that release's zip, 7z and "
-               "MSI, and its PDB was never published (nodejs/build#4591), so its thread-locals "
-               "are unknown. Use the node.exe from the zip or the MSI installer.",
-               guid, age, r.version);
-      out.error = m;
+      out.error = std::string("this node.exe (PDB GUID ") + guid + ", age " +
+                  std::to_string(age) + ") is " + r.reason +
+                  ", so its thread-locals are unknown. Use the node.exe from that release's "
+                  "zip or MSI installer, or another release.";
       return out;
     }
   }
@@ -374,7 +370,11 @@ TlsLayout DiscoverTls() {
   uint64_t end = 0;
   for (size_t i = 0; i < build->count; i++) {
     const win::TlsEntry& e = build->vars[i];
-    if (e.size == 0 || e.offset < end || e.offset + uint64_t{e.size} > g_template_size + 1) {
+    // Only the CRT's 1-byte _tls_end marker (classified leave) may sit just past the template.
+    const bool end_marker = strcmp(e.name, "libcmt!tlssup::(unnamed)") == 0 &&
+                            e.offset == g_template_size && e.size == 1;
+    if (e.size == 0 || e.offset < end ||
+        (e.offset + uint64_t{e.size} > g_template_size && !end_marker)) {
       out.error = std::string("fibers' thread-local table is inconsistent at ") + e.name;
       return out;
     }
