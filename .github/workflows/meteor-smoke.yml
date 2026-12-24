@@ -2,7 +2,10 @@ name: Meteor smoke test
 
 # Started by hand (not on pushes or tags: it depends on Meteor's installer and servers).
 # Creates a Meteor app per release, installs the package from npm with `meteor npm install`,
-# starts it with `meteor run` and checks fibers from server code (scripts/meteor-smoke.mjs).
+# starts it with `meteor run` and checks fibers from server code.
+#   mode smoke: a quick check of the basics (scripts/meteor-smoke.mjs)
+#   mode soak:  sustained load for `duration` minutes, then development reloads and a graceful
+#               shutdown (scripts/meteor-soak.mjs, described in test/meteor-soak/README.md)
 on:
   workflow_dispatch:
     inputs:
@@ -15,6 +18,20 @@ on:
       os:
         description: "Runners, JSON list"
         default: '["windows-latest"]'
+      mode:
+        description: "smoke, or soak (sustained load)"
+        type: choice
+        options: [smoke, soak]
+        default: smoke
+      duration:
+        description: "Soak: minutes of sustained load (at most 330: jobs end at 6 hours)"
+        default: "30"
+      scenarios:
+        description: "Soak: comma list of core, reload, shutdown"
+        default: "core,reload,shutdown"
+      lanes:
+        description: "Soak: comma list of core lanes (empty: all)"
+        default: ""
 
 permissions:
   contents: read
@@ -26,19 +43,37 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.os) }}
         release: ${{ fromJSON(inputs.releases) }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    # The soak's app adds accounts-password, whose argon2 is compiled on Windows by the node-gyp
+    # in Meteor's bundle; that node-gyp does not know windows-latest's Visual Studio 2026 (18),
+    # so a soak asked for on windows-latest runs on windows-2022.
+    runs-on: ${{ (inputs.mode == 'soak' && matrix.os == 'windows-latest') && 'windows-2022' || matrix.os }}
+    timeout-minutes: ${{ inputs.mode == 'soak' && 360 || 40 }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - name: Check the soak duration
+        if: inputs.mode == 'soak'
+        env:
+          DURATION: ${{ inputs.duration }}
+        shell: bash
+        run: |
+          if ! [[ "$DURATION" =~ ^[0-9]+(\.[0-9]+)?$ ]] || awk "BEGIN { exit !($DURATION > 330 || $DURATION < 1) }"; then
+            echo "duration must be a number of minutes from 1 to 330 (jobs end at 6 hours)"
+            exit 1
+          fi
       - name: Install Meteor (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           npx --yes meteor
           "$env:LOCALAPPDATA\.meteor" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      # Meteor 3.5.2's accounts-password rebuilds argon2 on Windows with a script that runs
+      # cross-env, which its package does not provide (test/meteor-soak/README.md).
+      - name: Provide cross-env for accounts-password's argon2 build (Windows)
+        if: runner.os == 'Windows' && inputs.mode == 'soak'
+        run: npm install --global cross-env@7
       - name: Install Meteor (Linux, macOS)
         if: runner.os != 'Windows'
         run: |
@@ -46,8 +81,32 @@ jobs:
           echo "$HOME/.meteor" >> "$GITHUB_PATH"
       - run: meteor --version
       - name: Smoke test
+        if: inputs.mode != 'soak'
         env:
           PACKAGE: ${{ inputs.package }}
           RELEASE: ${{ matrix.release }}
         run: node scripts/meteor-smoke.mjs "$RELEASE" "$PACKAGE"
         shell: bash
+      - name: Soak test
+        if: inputs.mode == 'soak'
+        env:
+          PACKAGE: ${{ inputs.package }}
+          RELEASE: ${{ matrix.release }}
+          DURATION: ${{ inputs.duration }}
+          SCENARIOS: ${{ inputs.scenarios }}
+          LANES: ${{ inputs.lanes }}
+        run: |
+          args=(--package "$PACKAGE" --minutes "$DURATION" --scenarios "$SCENARIOS" --report meteor-soak-report.json)
+          if [ -n "$LANES" ]; then args+=(--lanes "$LANES"); fi
+          set -o pipefail
+          node scripts/meteor-soak.mjs "$RELEASE" "${args[@]}" 2>&1 | tee meteor-soak.log
+        shell: bash
+      - name: Keep the soak report
+        if: always() && inputs.mode == 'soak'
+        uses: actions/upload-artifact@v7
+        with:
+          name: meteor-soak-${{ matrix.os }}-${{ matrix.release }}
+          path: |
+            meteor-soak-report.json
+            meteor-soak.log
+          if-no-files-found: ignore
