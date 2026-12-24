@@ -5,6 +5,7 @@
 //
 //   node scripts/win-tls-from-pdb.mjs --version v26.15.1            download, verify, extract
 //   node scripts/win-tls-from-pdb.mjs --version v26.15.1 --check    compare with the committed file
+//                                                                   (and write to --out if given)
 //   node scripts/win-tls-from-pdb.mjs --version v26.15.1 --exe node.exe --pdb node.pdb
 //        (local files; no download and no checksum verification: development only)
 //   options: --pdbutil <path to llvm-pdbutil>  --out <dir>  --keep (keep the downloads)
@@ -760,16 +761,28 @@ for (const v of all) {
 		`  ${hex(v.offset).padStart(6)} ${String(v.size).padStart(4)} ${v.origin.padEnd(7)} ${v.name}`,
 	);
 }
-const outFile = path.join(outDir, `${version}.json`);
+const committed = path.join(root, "native", "win-tls", `${version}.json`);
 if (check) {
-	const old = fs.existsSync(outFile) ? fs.readFileSync(outFile, "utf8") : "";
-	if (old !== json) {
-		const generated = path.join(os.tmpdir(), `${version}.generated.json`);
-		fs.writeFileSync(generated, json);
-		fail(`${outFile} differs from the generated layout (${generated})`);
+	// Compares with the committed file; the generated one goes to --out if given.
+	const old = fs.existsSync(committed)
+		? fs.readFileSync(committed, "utf8")
+		: "";
+	if (opt("--out") !== undefined) {
+		fs.mkdirSync(outDir, { recursive: true });
+		fs.writeFileSync(path.join(outDir, `${version}.json`), json);
 	}
-	console.log(`${outFile} matches`);
+	if (old !== json) {
+		const a = old.split("\n");
+		const b = json.split("\n");
+		const first = a.findIndex((line, i) => line !== b[i]);
+		console.error(`first difference at line ${first + 1}:`);
+		console.error(`  committed: ${a[first] ?? "(end)"}`);
+		console.error(`  generated: ${b[first] ?? "(end)"}`);
+		fail(`${committed} differs from the generated layout`);
+	}
+	console.log(`${committed} matches`);
 } else {
+	const outFile = path.join(outDir, `${version}.json`);
 	fs.mkdirSync(outDir, { recursive: true });
 	fs.writeFileSync(outFile, json);
 	console.log(

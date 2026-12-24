@@ -364,7 +364,6 @@ export function runChild(
 // same crash on Linux and macOS.
 const windowsCrashSignals = new Map([
 	[0x80000003, "SIGTRAP"], // STATUS_BREAKPOINT: V8's fatal error (int3)
-	[3, "SIGABRT"], // abort() in the static CRT (fibers' Fatal)
 	[0x40000015, "SIGABRT"], // STATUS_FATAL_APP_EXIT: abort() with an error report
 	[0xc0000409, "SIGABRT"], // STATUS_STACK_BUFFER_OVERRUN: __fastfail, also abort()
 	[0xc0000005, "SIGSEGV"], // STATUS_ACCESS_VIOLATION

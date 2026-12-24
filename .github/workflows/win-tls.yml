@@ -123,7 +123,7 @@ jobs:
           for v in $versions; do
             echo "::group::v$v ($mode)"
             if [ "$mode" = check ]; then
-              node scripts/win-tls-from-pdb.mjs --version "v$v" --pdbutil "$PDBUTIL" --check 2>&1 | tee "out/v$v.log"
+              node scripts/win-tls-from-pdb.mjs --version "v$v" --pdbutil "$PDBUTIL" --check --out out 2>&1 | tee "out/v$v.log"
             else
               node scripts/win-tls-from-pdb.mjs --version "v$v" --pdbutil "$PDBUTIL" --out out 2>&1 | tee "out/v$v.log"
             fi

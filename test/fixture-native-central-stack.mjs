@@ -2,8 +2,9 @@
 // every fiber start set it to a fiber's (fibers.cc, SetFiberStackLimit): a thread with a deeper
 // JS stack then crashed on a garbage collection or a throw deep in its own stack. Cases:
 //   main      the main thread; run with --stack-size above a fiber's 1 MiB of JS stack
-//   worker    a worker's thread (4 MB of stack by default)
-// Both need --expose-gc. Each reports how deep it went and what worked there.
+//   worker    a worker's thread (4 MB of stack by default; argv[3]: resourceLimits.stackSizeMb)
+//   in-fiber  GC, throw and wasm deep in a fiber's own stack
+// All need --expose-gc. Each reports how deep it went and what worked there.
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
 import { caseName, report } from "./report.mjs";
 
@@ -89,14 +90,43 @@ async function deepInOwnStack() {
 	return { max, depth, collected, caught, wasm, wasmDeep };
 }
 
+/** The same inside a fiber, after other fibers ran. */
+async function deepInFiber() {
+	await Fiber.run(() => Fiber.await(Promise.resolve()));
+	return Fiber.run(() => {
+		maxDepth();
+		const max = maxDepth();
+		Fiber.await(Promise.resolve());
+		const depth = Math.floor(max / 2);
+		const collected = descend(depth, () => {
+			globalThis.gc();
+			return 0;
+		});
+		const caught = descend(depth, () => {
+			try {
+				throw new Error("deep");
+			} catch {
+				return 0;
+			}
+		});
+		const wasm = callsJs();
+		const wasmDeep = descend(depth, callsJs);
+		return { max, depth, collected, caught, wasm, wasmDeep };
+	});
+}
+
 if (!isMainThread) {
 	parentPort.postMessage(await deepInOwnStack());
 } else if (caseName === "main") {
 	await report(await deepInOwnStack());
+} else if (caseName === "in-fiber") {
+	await report(await deepInFiber());
 } else if (caseName === "worker") {
+	const stackSizeMb = process.argv[3] ? Number(process.argv[3]) : undefined;
 	const worker = new Worker(new URL(import.meta.url), {
 		argv: [caseName],
 		workerData: { role: "worker" },
+		...(stackSizeMb ? { resourceLimits: { stackSizeMb } } : {}),
 	});
 	const exited = new Promise((resolve) => worker.once("exit", resolve));
 	const result = await new Promise((resolve, reject) => {

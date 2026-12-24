@@ -4,7 +4,13 @@
 import "./helpers.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	cpSync,
+	existsSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
@@ -122,7 +128,7 @@ describe("loading the package", () => {
 		observed.match(result.stdout, /freebsd-\w+ is not supported/);
 	});
 
-	// SPIKE: Windows node.exe has no symbol table at all (thread-locals come from a PDB table).
+	// Windows: node.exe never has a symbol table (fibers' table comes from its PDB); see below.
 	test("a stripped node binary throws ERR_FIBER_UNSUPPORTED_NODE", {
 		skip: process.platform === "win32",
 	}, async () => {
@@ -170,5 +176,94 @@ describe("loading the package", () => {
 			);
 		}
 		assert.ok(classes.has("swap"), "at least one thread-local is swapped");
+	});
+});
+
+// Windows: fibers knows a node.exe build by its CodeView GUID and age and the size of its TLS
+// template (README: Requirements). Each test patches a copy of node.exe; the copy is otherwise the
+// same build, so only the identity check can refuse it.
+describe("loading the package on Windows", {
+	skip: process.platform !== "win32",
+}, () => {
+	/** A copy of node.exe with `patch(buffer, pe)` applied. */
+	async function patchedNode(patch) {
+		const { codeView, DIR, parsePe } = await import("../scripts/pe.mjs");
+		const buf = readFileSync(process.execPath);
+		const img = parsePe(buf);
+		assert.ok(codeView(img), "node.exe has a CodeView record");
+		patch(buf, img, DIR);
+		const node = join(tmpDir(), "node.exe");
+		writeFileSync(node, buf);
+		return node;
+	}
+
+	/** File offset of the CodeView record's GUID. */
+	function guidOffset(buf, img, DIR) {
+		const d = img.dir(DIR.DEBUG);
+		const base = img.off(d.rva, d.size);
+		for (let p = base; p < base + d.size; p += 28) {
+			const raw = buf.readUInt32LE(p + 24);
+			if (
+				buf.readUInt32LE(p + 12) === 2 &&
+				buf.toString("latin1", raw, raw + 4) === "RSDS"
+			) {
+				return raw + 4;
+			}
+		}
+		throw new Error("no RSDS record");
+	}
+
+	async function load(node) {
+		const result = await runChild(FIXTURE, {
+			caseName: "stripped-node",
+			execPath: node,
+			timeout: 120_000,
+			stress: false,
+		});
+		assertCleanExit(result, "patched node.exe");
+		const [report] = result.reports;
+		expectReported(report, {
+			code: "ERR_FIBER_UNSUPPORTED_NODE",
+			name: "Error",
+		});
+		return report.error.message;
+	}
+
+	test("an unknown build (another GUID) throws ERR_FIBER_UNSUPPORTED_NODE", async () => {
+		const node = await patchedNode((buf, img, DIR) => {
+			const g = guidOffset(buf, img, DIR);
+			buf[g] ^= 0xff;
+		});
+		observed.match(await load(node), /is not a build fibers knows/);
+	});
+
+	test("a known GUID with another TLS template size throws ERR_FIBER_UNSUPPORTED_NODE", async () => {
+		const node = await patchedNode((buf, img, DIR) => {
+			// SizeOfZeroFill: the loader then gives every thread a slightly larger TLS block.
+			const p = img.off(img.dir(DIR.TLS).rva, 40);
+			buf.writeUInt32LE(buf.readUInt32LE(p + 32) + 16, p + 32);
+		});
+		observed.match(await load(node), /TLS template is/);
+	});
+
+	test("the standalone node.exe of v26.15.0 (no published PDB) is refused by name", async () => {
+		// E9E83BBE-...: nodejs/build#4591. Its GUID written into a copy of this node.exe.
+		const refused = "E9E83BBE-";
+		const header = readFileSync(
+			join(rootDir, "native", "win_tls_table.h"),
+			"utf8",
+		);
+		const m = /\{"v26\.15\.0", "([0-9A-F-]{36})", (\d+)\}/.exec(header);
+		assert.ok(m?.[1].startsWith(refused), "the table refuses that build");
+		const [d1, d2, d3, d4, d5] = m[1].split("-");
+		const node = await patchedNode((buf, img, DIR) => {
+			const g = guidOffset(buf, img, DIR);
+			buf.writeUInt32LE(Number.parseInt(d1, 16), g);
+			buf.writeUInt16LE(Number.parseInt(d2, 16), g + 4);
+			buf.writeUInt16LE(Number.parseInt(d3, 16), g + 6);
+			Buffer.from(d4 + d5, "hex").copy(buf, g + 8);
+			buf.writeUInt32LE(Number(m[2]), g + 16);
+		});
+		observed.match(await load(node), /nodejs\/build#4591/);
 	});
 });
