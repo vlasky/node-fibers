@@ -4,6 +4,8 @@
 //   node scripts/win-tls-releases.mjs admitted         JSON array of the versions in the table
 //   node scripts/win-tls-releases.mjs latest           JSON array: the newest admitted version of
 //                                                      each supported major
+//   node scripts/win-tls-releases.mjs cohorts          JSON array: the newest admitted version of
+//                                                      each distinct thread-local layout
 //   node scripts/win-tls-releases.mjs missing          JSON array: official releases of the
 //                                                      supported majors not in the table
 //                                                      (reads https://nodejs.org/dist/index.json)
@@ -46,6 +48,26 @@ switch (command) {
 				.at(-1),
 		).filter(Boolean);
 		break;
+	case "cohorts": {
+		// The newest version of each distinct layout (offsets, sizes and names, with Rust's crate
+		// hashes ignored): with the newest of each major, the versions the full suite runs on.
+		const groups = new Map();
+		for (const v of admitted()) {
+			const b = JSON.parse(
+				fs.readFileSync(path.join(dir, `v${v}.json`), "utf8"),
+			);
+			const key = JSON.stringify(
+				b.vars.map((x) => [
+					x.offset,
+					x.size,
+					x.name.replace(/std-[0-9a-f]+\.[^:]*/, "std"),
+				]),
+			);
+			groups.set(key, v);
+		}
+		result = [...new Set(groups.values())].sort(byVersion);
+		break;
+	}
 	case "missing": {
 		const res = await fetch("https://nodejs.org/dist/index.json");
 		if (!res.ok) throw new Error(`index.json: HTTP ${res.status}`);
@@ -74,7 +96,7 @@ switch (command) {
 	}
 	default:
 		console.error(
-			"usage: win-tls-releases.mjs admitted|latest|missing|chunks <N> <list>",
+			"usage: win-tls-releases.mjs admitted|latest|cohorts|missing|chunks <N> <list>",
 		);
 		process.exit(2);
 }

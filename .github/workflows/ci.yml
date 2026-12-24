@@ -2,7 +2,8 @@ name: CI
 
 # Every push and pull request: lint, then the suite on Node 24 and 26, on x64 Linux, x64 Windows and
 # arm64 macOS.
-# v* tags also: the stress pass, the prebuilt binaries, and the npm release.
+# v* tags also: the stress pass, the prebuilt binaries (Windows: each tested with every node.exe in
+# the thread-local table, and installed from the packed tarball), and the npm release.
 #
 # macOS runners: GitHub's hosted macOS arm64 runners are often unavailable (a job that gets none
 # is cancelled, which fails the run even with continue-on-error), so
@@ -44,13 +45,20 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       latest: ${{ steps.versions.outputs.latest }}
+      admitted: ${{ steps.versions.outputs.admitted }}
+      full: ${{ steps.versions.outputs.full }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24
       - id: versions
-        run: echo "latest=$(node scripts/win-tls-releases.mjs latest)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "latest=$(node scripts/win-tls-releases.mjs latest)" >> "$GITHUB_OUTPUT"
+          echo "admitted=$(node scripts/win-tls-releases.mjs admitted)" >> "$GITHUB_OUTPUT"
+          full="$(node -e 'console.log(JSON.stringify([...new Set([...JSON.parse(process.argv[1]), ...JSON.parse(process.argv[2])])]))' \
+            "$(node scripts/win-tls-releases.mjs latest)" "$(node scripts/win-tls-releases.mjs cohorts)")"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
 
   test-windows:
     needs: windows-versions
@@ -139,6 +147,143 @@ jobs:
           path: prebuilds/
           if-no-files-found: error
 
+  prebuilds-windows:
+    # One binary per ABI, built on a pinned image with the newest Node of that major in the table;
+    # windows-prebuild-matrix then loads that same binary with every node.exe in the table.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, test, test-windows, windows-versions]
+    strategy:
+      matrix:
+        node: ${{ fromJSON(needs.windows-versions.outputs.latest) }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: node scripts/build-prebuilds.mjs --current
+      - name: The prebuilt binary loads and runs a fiber with this Node
+        shell: bash
+        run: |
+          rm -rf build
+          pnpm run build:js
+          node -e '
+            const { Fiber } = require("./dist/index.cjs");
+            Fiber.run(() => Fiber.await(Promise.resolve(42))).then((value) => {
+              if (value !== 42) throw new Error("got " + value);
+              console.log("prebuild ok:", process.version, process.versions.modules);
+            });
+          '
+      - id: abi
+        shell: bash
+        run: echo "major=$(node -p 'process.versions.node.split(".")[0]')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prebuilds-windows-node${{ steps.abi.outputs.major }}
+          path: prebuilds/
+          if-no-files-found: error
+
+  windows-prebuild-matrix:
+    # The shipped Windows binary of each ABI with every node.exe in the table: the full suite with
+    # the newest of each major and the newest of each distinct thread-local layout, a load and a
+    # fiber with the others.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-versions, prebuilds-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.windows-versions.outputs.admitted) }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      FULL: ${{ contains(fromJSON(needs.windows-versions.outputs.full), matrix.node) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run build:js
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: prebuilds-windows-*
+          path: prebuilds/
+          merge-multiple: true
+      - name: Load the prebuilt binary and run a fiber
+        shell: bash
+        run: |
+          ls prebuilds/win32-x64
+          node -e '
+            const { Fiber } = require("./dist/index.cjs");
+            Fiber.run(() => Fiber.await(Promise.resolve(42))).then((value) => {
+              if (value !== 42) throw new Error("got " + value);
+              const layout = Fiber._tlsLayout().split("\n").filter(Boolean);
+              console.log("ok:", process.version, layout.length, "thread-locals");
+            });
+          '
+      - if: env.FULL == 'true'
+        run: pnpm test
+
+  windows-install:
+    # The packed tarball, installed on a fresh runner: the install must use the prebuilt binary
+    # (no build/ directory, so no compiler was needed), and the suite runs from the installed
+    # package.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-versions, prebuilds, prebuilds-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.windows-versions.outputs.latest) }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run build:js
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: prebuilds-*
+          path: prebuilds/
+          merge-multiple: true
+      - name: Install the packed tarball and run the suite from it
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm pack --pack-destination "$RUNNER_TEMP"
+          app="$RUNNER_TEMP/app"
+          mkdir -p "$app"
+          cd "$app"
+          npm init -y > /dev/null
+          npm install "$RUNNER_TEMP"/vlasky-fibers-*.tgz 2>&1 | tee install.log
+          pkg="$app/node_modules/@vlasky/fibers"
+          if [ -e "$pkg/build" ]; then
+            echo "the install built from source"
+            exit 1
+          fi
+          cp -R "$GITHUB_WORKSPACE/test" "$GITHUB_WORKSPACE/scripts" "$pkg/"
+          cd "$pkg"
+          # readme.test.mjs reads src/, which the package does not ship.
+          files=()
+          for f in test/*.test.mjs; do
+            [ "$f" = test/readme.test.mjs ] || files+=("$f")
+          done
+          FIBERS_TEST_INSTALLED=1 node --expose-gc --test "${files[@]}"
+
   stage:
     # npm trusted publishing (OIDC): no token is stored. The package's trusted publisher on
     # npmjs.com names this repository and this workflow file (ci.yml). The staged version is not
@@ -146,7 +291,7 @@ jobs:
     #   npm stage list @vlasky/fibers
     #   npm stage approve <stage-id>
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [prebuilds]
+    needs: [prebuilds, prebuilds-windows, windows-prebuild-matrix, windows-install]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -177,7 +322,7 @@ jobs:
           pattern: prebuilds-*
           path: prebuilds/
           merge-multiple: true
-      - name: Four prebuilt binaries, each loadable on the oldest supported system
+      - name: Six prebuilt binaries, each loadable on the oldest supported system
         run: |
           find prebuilds -name fibers.node | sort
           node scripts/check-prebuilds.mjs --release

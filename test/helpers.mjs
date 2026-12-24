@@ -86,7 +86,11 @@ function checkBuild() {
 	}
 }
 
-checkBuild();
+// FIBERS_TEST_INSTALLED=1: the tests run inside an installed package (CI's Windows install check),
+// which has no src/.
+if (process.env.FIBERS_TEST_INSTALLED !== "1") {
+	checkBuild();
+}
 
 const { Fiber } = await import("../dist/index.js");
 

@@ -1,7 +1,7 @@
 {
 	"name": "@vlasky/fibers",
-	"version": "0.3.0",
-	"description": "Fibers for stock Node.js 24/26 on x64 Linux and arm64 macOS: node-fibers' native core (libcoro, one OS thread) with a promise-based API (Fiber.run / Fiber.await). A fork of @mrwinston/fibers.",
+	"version": "0.4.0",
+	"description": "Fibers for stock Node.js 24/26 on x64 Linux, arm64 macOS and x64 Windows: node-fibers' native core (one OS thread) with a promise-based API (Fiber.run / Fiber.await). A fork of @mrwinston/fibers.",
 	"type": "module",
 	"main": "dist/index.cjs",
 	"types": "dist/index.d.cts",
@@ -45,7 +45,8 @@
 		"v8",
 		"meteor",
 		"macos",
-		"apple-silicon"
+		"apple-silicon",
+		"windows"
 	],
 	"license": "MIT",
 	"repository": {
