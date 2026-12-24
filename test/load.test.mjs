@@ -133,11 +133,17 @@ describe("loading the package", () => {
 		// A full build: not repeated for every stress setting. Node 24 before 24.15.0: node-gyp 13
 		// (this repository's) needs 24.15.0 or later, and on Windows node could not find the copied
 		// script in this directory on 24.4.1 and 24.14.1 (not investigated).
-		skip: process.env.FIBERS_TEST_STRESS_FLAGS
-			? "a build per stress setting"
-			: nodeMajor === 24 && Number(process.versions.node.split(".")[1]) < 15
-				? "Node 24 before 24.15.0"
-				: false,
+		// A full native build, which may need the network for node-gyp outside Windows CI: on
+		// Windows, or with FIBERS_TEST_SOURCE_BUILD=1.
+		skip:
+			process.platform !== "win32" &&
+			process.env.FIBERS_TEST_SOURCE_BUILD !== "1"
+				? "Windows only, or FIBERS_TEST_SOURCE_BUILD=1"
+				: process.env.FIBERS_TEST_STRESS_FLAGS
+					? "a build per stress setting"
+					: nodeMajor === 24 && Number(process.versions.node.split(".")[1]) < 15
+						? "Node 24 before 24.15.0"
+						: false,
 		timeout: 600_000,
 	}, () => {
 		const dir = join(tmpDir(), "a dir with spaces, ünïcödé");
@@ -305,5 +311,131 @@ describe("loading the package on Windows", {
 			buf.writeUInt32LE(Number(m[2]), g + 16);
 		});
 		observed.match(await load(node), /nodejs\/build#4591/);
+	});
+});
+
+// Windows build identity without a Windows machine: a minimal PE file with a CodeView record
+// stands in for node.exe (process.execPath), and the platform is faked.
+describe("Windows: unknown and refused node.exe builds, install and load", () => {
+	/** A minimal x64 PE32+ file whose CodeView record has this GUID and age. */
+	function fakeNodeExe(guid, age) {
+		const buf = Buffer.alloc(0x400);
+		buf.writeUInt16LE(0x5a4d, 0);
+		buf.writeUInt32LE(0x40, 0x3c);
+		buf.writeUInt32LE(0x4550, 0x40);
+		buf.writeUInt16LE(0x8664, 0x44); // machine
+		buf.writeUInt16LE(1, 0x46); // sections
+		buf.writeUInt16LE(0xf0, 0x54); // optional header size
+		const opt = 0x58;
+		buf.writeUInt16LE(0x20b, opt);
+		buf.writeUInt32LE(16, opt + 108);
+		buf.writeUInt32LE(0x1000, opt + 112 + 6 * 8); // debug directory RVA
+		buf.writeUInt32LE(28, opt + 112 + 6 * 8 + 4);
+		const sect = opt + 0xf0;
+		buf.write(".rdata", sect, "latin1");
+		buf.writeUInt32LE(0x200, sect + 8);
+		buf.writeUInt32LE(0x1000, sect + 12);
+		buf.writeUInt32LE(0x200, sect + 16);
+		buf.writeUInt32LE(0x200, sect + 20);
+		const dbg = 0x200;
+		buf.writeUInt32LE(2, dbg + 12); // IMAGE_DEBUG_TYPE_CODEVIEW
+		buf.writeUInt32LE(40, dbg + 16);
+		buf.writeUInt32LE(0x240, dbg + 24);
+		buf.write("RSDS", 0x240, "latin1");
+		const [d1, d2, d3, d4, d5] = guid.split("-");
+		buf.writeUInt32LE(Number.parseInt(d1, 16), 0x244);
+		buf.writeUInt16LE(Number.parseInt(d2, 16), 0x248);
+		buf.writeUInt16LE(Number.parseInt(d3, 16), 0x24a);
+		Buffer.from(d4 + d5, "hex").copy(buf, 0x24c);
+		buf.writeUInt32LE(age, 0x254);
+		const file = join(tmpDir(), "node.exe");
+		writeFileSync(file, buf);
+		return file;
+	}
+
+	const table = readFileSync(
+		join(rootDir, "native", "win_tls_table.h"),
+		"latin1",
+	);
+	const known =
+		/kBuilds\[\] = \{\n {4}\{"v[\d.]+", "([0-9A-F-]{36})", (\d+),/.exec(table);
+	const refused =
+		/kRefused\[\] = \{\n {4}\{"v[\d.]+", "([0-9A-F-]{36})", (\d+),/.exec(table);
+	const asWindows = (exe) =>
+		"data:text/javascript," +
+		encodeURIComponent(
+			'Object.defineProperty(process,"platform",{value:"win32"});' +
+				'Object.defineProperty(process,"arch",{value:"x64"});' +
+				`process.execPath=${JSON.stringify(exe)};`,
+		);
+	/** install.mjs in a copy without prebuilds/, as if on Windows with `exe` as node.exe. */
+	function install(exe, env = {}) {
+		const copy = tmpDir();
+		for (const entry of ["scripts", "native"]) {
+			cpSync(join(rootDir, entry), join(copy, entry), { recursive: true });
+		}
+		const childEnv = { ...process.env, ...env };
+		delete childEnv.npm_config_node_gyp;
+		return spawnSync(
+			process.execPath,
+			["--import", asWindows(exe), join(copy, "scripts", "install.mjs")],
+			{ encoding: "utf8", env: childEnv },
+		);
+	}
+
+	test("install builds nothing for an unknown build, and an explicit rebuild fails", () => {
+		const exe = fakeNodeExe("01234567-89AB-CDEF-0123-456789ABCDEF", 1);
+		const result = install(exe);
+		assert.equal(result.status, 0, result.stderr);
+		observed.match(
+			result.stdout,
+			/is not a build fibers knows .*nothing was built/s,
+		);
+		const rebuild = install(exe, { npm_command: "rebuild" });
+		assert.equal(rebuild.status, 1, rebuild.stdout);
+		observed.match(rebuild.stderr, /is not a build fibers knows/);
+	});
+
+	test("install builds nothing for a known GUID with another age", () => {
+		assert.ok(known, "the table has builds");
+		const result = install(fakeNodeExe(known[1], Number(known[2]) + 1));
+		assert.equal(result.status, 0, result.stderr);
+		observed.match(result.stdout, /is not a build fibers knows/);
+	});
+
+	test("install builds nothing for a refused build and says why", () => {
+		assert.ok(refused, "the table refuses a build");
+		const result = install(fakeNodeExe(refused[1], Number(refused[2])));
+		assert.equal(result.status, 0, result.stderr);
+		observed.match(result.stdout, /nodejs\/build#4591/);
+	});
+
+	test("with nothing built, loading with an unknown or refused build throws ERR_FIBER_UNSUPPORTED_NODE", async () => {
+		const pkg = tmpDir();
+		cpSync(join(rootDir, "dist"), join(pkg, "dist"), { recursive: true });
+		cpSync(
+			join(rootDir, "native", "win_tls_table.h"),
+			join(pkg, "native", "win_tls_table.h"),
+		);
+		for (const [exe, pattern] of [
+			[
+				fakeNodeExe("01234567-89AB-CDEF-0123-456789ABCDEF", 1),
+				/not a build fibers knows/,
+			],
+			[fakeNodeExe(refused[1], Number(refused[2])), /nodejs\/build#4591/],
+		]) {
+			const result = await runChild(FIXTURE, {
+				caseName: "not-built",
+				args: [join(pkg, "dist", "index.js")],
+				flags: ["--import", asWindows(exe)],
+			});
+			assertCleanExit(result, "not-built on Windows");
+			const [report] = result.reports;
+			expectReported(report, {
+				code: "ERR_FIBER_UNSUPPORTED_NODE",
+				name: "Error",
+			});
+			observed.match(report.error.message, pattern);
+		}
 	});
 });

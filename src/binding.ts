@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { join as joinPath } from "node:path";
 import { codedError } from "./errors.ts";
 import type { FiberStats } from "./types.ts";
+import { unknownWindowsBuild } from "./windows-build.ts";
 
 /**
  * `true`: the environment is shutting down and the native core has asked V8 to terminate this
@@ -87,6 +88,25 @@ const built = joinPath(
 	"Release",
 	"fibers.node",
 );
+
+if (
+	process.platform === "win32" &&
+	!existsSync(prebuilt) &&
+	!existsSync(built)
+) {
+	// Nothing was built because no binary could load with this node.exe (scripts/install.mjs).
+	const why = unknownWindowsBuild(
+		joinPath(import.meta.dirname, "..", "native", "win_tls_table.h"),
+	);
+	if (why !== undefined) {
+		throw codedError(
+			new Error(
+				`fibers: ${why}. A newer Node release needs a newer fibers; custom builds are not supported.`,
+			),
+			"ERR_FIBER_UNSUPPORTED_NODE",
+		);
+	}
+}
 
 if (!existsSync(prebuilt) && !existsSync(built)) {
 	// No prebuilt binary for this Node, and none built: the install's build failed (on macOS and
