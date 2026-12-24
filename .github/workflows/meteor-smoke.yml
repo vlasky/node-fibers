@@ -1,0 +1,53 @@
+name: Meteor smoke test
+
+# Started by hand (not on pushes or tags: it depends on Meteor's installer and servers).
+# Creates a Meteor app per release, installs the package from npm with `meteor npm install`,
+# starts it with `meteor run` and checks fibers from server code (scripts/meteor-smoke.mjs).
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Package spec to install (npm spec, tarball URL)"
+        default: "@vlasky/fibers@latest"
+      releases:
+        description: "Meteor releases, JSON list"
+        default: '["3.5.2", "3.6.3", "3.6.4"]'
+      os:
+        description: "Runners, JSON list"
+        default: '["windows-latest"]'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+        release: ${{ fromJSON(inputs.releases) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install Meteor (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npx --yes meteor
+          "$env:LOCALAPPDATA\.meteor" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Install Meteor (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://install.meteor.com/ | sh
+          echo "$HOME/.meteor" >> "$GITHUB_PATH"
+      - run: meteor --version
+      - name: Smoke test
+        env:
+          PACKAGE: ${{ inputs.package }}
+          RELEASE: ${{ matrix.release }}
+        run: node scripts/meteor-smoke.mjs "$RELEASE" "$PACKAGE"
+        shell: bash
