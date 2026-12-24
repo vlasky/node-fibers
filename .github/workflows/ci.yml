@@ -51,7 +51,7 @@ jobs:
     outputs:
       latest: ${{ steps.versions.outputs.latest }}
       admitted: ${{ steps.versions.outputs.admitted }}
-      full: ${{ steps.versions.outputs.full }}
+      cohorts: ${{ steps.versions.outputs.cohorts }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -60,10 +60,10 @@ jobs:
       - id: versions
         run: |
           echo "latest=$(node scripts/win-tls-releases.mjs latest)" >> "$GITHUB_OUTPUT"
-          echo "admitted=$(node scripts/win-tls-releases.mjs admitted)" >> "$GITHUB_OUTPUT"
-          full="$(node -e 'console.log(JSON.stringify([...new Set([...JSON.parse(process.argv[1]), ...JSON.parse(process.argv[2])])]))' \
+          # The newest version of each distinct thread-local layout, without those in latest.
+          cohorts="$(node -e 'const l = JSON.parse(process.argv[1]); console.log(JSON.stringify(JSON.parse(process.argv[2]).filter((v) => !l.includes(v))))' \
             "$(node scripts/win-tls-releases.mjs latest)" "$(node scripts/win-tls-releases.mjs cohorts)")"
-          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "cohorts=$cohorts" >> "$GITHUB_OUTPUT"
 
   test-windows:
     needs: windows-versions
@@ -154,7 +154,7 @@ jobs:
 
   prebuilds-windows:
     # One binary per ABI, built on a pinned image with the newest Node of that major in the table;
-    # windows-prebuild-matrix then loads that same binary with every node.exe in the table.
+    # windows-every-node then loads that same binary with every node.exe in the table.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [lint, test, test-windows, windows-versions]
     strategy:
@@ -193,57 +193,116 @@ jobs:
           path: prebuilds/
           if-no-files-found: error
 
-  windows-prebuild-matrix:
-    # The shipped Windows binary of each ABI with every node.exe in the table: the full suite with
-    # the newest of each major and the newest of each distinct thread-local layout, a load and a
-    # fiber with the others.
+  windows-every-node:
+    # The shipped Windows binary of each ABI with every node.exe of that major in the table, one
+    # after another in one job: load it and run scripts/fiber-workout.cjs (suspend and resume,
+    # interleaved fibers, GC and throw in a fiber, AsyncLocalStorage, stats, a stack-release
+    # cycle). Every version runs; the summary lists each result, and any failure fails the job.
+    # node.exe comes from each release's zip, checked against its SHASUMS256.txt when downloaded
+    # and against the SHA-256 the table recorded (native/win-tls/v<version>.json) every time; the
+    # node.exe files of a major are cached together, keyed by those table files.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows-versions, prebuilds-windows]
     strategy:
       fail-fast: false
       matrix:
-        node: ${{ fromJSON(needs.windows-versions.outputs.admitted) }}
+        major: [24, 26]
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      FULL: ${{ contains(fromJSON(needs.windows-versions.outputs.full), matrix.node) }}
     steps:
       - uses: actions/checkout@v7
-      # node.exe from the release zip, cached per version and checked against the SHA-256 the
-      # table recorded from the verified release (native/win-tls/v<version>.json).
-      - id: exe
-        shell: bash
-        run: |
-          sha="$(sed -n 's/.*"exeSha256": "\([0-9a-f]\{64\}\)".*/\1/p' "native/win-tls/v${{ matrix.node }}.json")"
-          [ -n "$sha" ]
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "dir=$RUNNER_TEMP/node-${{ matrix.node }}" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v5
-        with:
-          path: ${{ steps.exe.outputs.dir }}
-          key: node-win-x64-${{ matrix.node }}-${{ steps.exe.outputs.sha }}
-      - name: node.exe ${{ matrix.node }}
-        shell: bash
-        env:
-          V: ${{ matrix.node }}
-          SHA: ${{ steps.exe.outputs.sha }}
-          DIR: ${{ steps.exe.outputs.dir }}
-        run: |
-          set -euo pipefail
-          if [ ! -f "$DIR/node.exe" ]; then
-            zip="node-v$V-win-x64.zip"
-            curl -sSfLo "$RUNNER_TEMP/$zip" "https://nodejs.org/dist/v$V/$zip"
-            curl -sSfLo "$RUNNER_TEMP/SHASUMS256.txt" "https://nodejs.org/dist/v$V/SHASUMS256.txt"
-            (cd "$RUNNER_TEMP" && grep " $zip\$" SHASUMS256.txt | sha256sum -c -)
-            7z x -y -bd -o"$RUNNER_TEMP/unzip" "$RUNNER_TEMP/$zip" > /dev/null
-            mv "$RUNNER_TEMP/unzip/node-v$V-win-x64" "$DIR"
-          fi
-          echo "$SHA  $DIR/node.exe" | sha256sum -c -
-          echo "$DIR" >> "$GITHUB_PATH"
       - uses: pnpm/action-setup@v6
         with:
           version: 10
-      - run: node --version
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.major }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run build:js
+      - uses: actions/download-artifact@v8
+        with:
+          name: prebuilds-windows-node${{ matrix.major }}
+          path: prebuilds/
+      - uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/node-exe
+          key: node-exe-win-x64-${{ matrix.major }}-${{ hashFiles(format('native/win-tls/v{0}.*.json', matrix.major)) }}
+      - name: Every node.exe of Node ${{ matrix.major }} in the table
+        shell: bash
+        env:
+          MAJOR: ${{ matrix.major }}
+        run: |
+          set -uo pipefail
+          cache="$RUNNER_TEMP/node-exe"
+          mkdir -p "$cache"
+          summary=()
+          failed=0
+          for json in native/win-tls/v"$MAJOR".*.json; do
+            v="$(basename "$json" .json)"
+            v="${v#v}"
+            sha="$(sed -n 's/.*"exeSha256": "\([0-9a-f]\{64\}\)".*/\1/p' "$json")"
+            exe="$cache/$v/node.exe"
+            start=$SECONDS
+            result=ok
+            if [ ! -f "$exe" ]; then
+              zip="node-v$v-win-x64.zip"
+              if ! { curl -sSfLo "$RUNNER_TEMP/$zip" "https://nodejs.org/dist/v$v/$zip" &&
+                     curl -sSfLo "$RUNNER_TEMP/SHASUMS256.txt" "https://nodejs.org/dist/v$v/SHASUMS256.txt" &&
+                     (cd "$RUNNER_TEMP" && grep " $zip\$" SHASUMS256.txt | sha256sum -c - > /dev/null) &&
+                     7z e -y -bd -o"$cache/$v" "$RUNNER_TEMP/$zip" "node-v$v-win-x64/node.exe" > /dev/null; }; then
+                result="download failed"
+              fi
+              rm -f "$RUNNER_TEMP/$zip"
+            fi
+            if [ "$result" = ok ] && ! echo "$sha  $exe" | sha256sum -c - > /dev/null; then
+              result="node.exe SHA-256 mismatch"
+              rm -rf "${cache:?}/$v"
+            fi
+            if [ "$result" = ok ]; then
+              if ! out="$("$exe" --expose-gc scripts/fiber-workout.cjs 2>&1)"; then
+                result="FAILED"
+              fi
+              echo "v$v: $out"
+            fi
+            [ "$result" = ok ] || failed=1
+            summary+=("$(printf '%-9s %-28s %3ss' "$v" "$result" "$((SECONDS - start))")")
+          done
+          echo
+          echo "version   result                       time"
+          printf '%s\n' "${summary[@]}"
+          {
+            echo "### Node $MAJOR: the prebuild with every node.exe in the table"
+            echo '```'
+            printf '%s\n' "${summary[@]}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+
+  windows-cohorts:
+    # The full suite and the stress pass with the prebuild on one node.exe per distinct
+    # thread-local layout: the newest release of each layout in native/win-tls/
+    # (scripts/win-tls-releases.mjs cohorts), except the newest 24.x and 26.x, which test-windows
+    # covers. As of 0.4.0: 24.4.1 (24.0.0-24.4.1), 24.12.0, 24.14.1, 24.17.0, 24.18.1, 24.19.0,
+    # 24.21.0, 26.0.0, 26.2.0, 26.3.1, 26.8.2, 26.10.0, 26.11.1; each stands for the releases
+    # between it and the previous one, which share its layout.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-versions, prebuilds-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.windows-versions.outputs.cohorts) }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build:js
       - uses: actions/download-artifact@v8
@@ -251,23 +310,13 @@ jobs:
           pattern: prebuilds-windows-*
           path: prebuilds/
           merge-multiple: true
-      - name: Load the prebuilt binary and run a fiber
-        shell: bash
-        run: |
-          ls prebuilds/win32-x64
-          node -e '
-            const { Fiber } = require("./dist/index.cjs");
-            Fiber.run(() => Fiber.await(Promise.resolve(42))).then((value) => {
-              if (value !== 42) throw new Error("got " + value);
-              const layout = Fiber._tlsLayout().split("\n").filter(Boolean);
-              console.log("ok:", process.version, layout.length, "thread-locals");
-            });
-          '
-      - if: env.FULL == 'true'
-        run: pnpm test
+      - run: pnpm test
         env:
           # The test runner of some Node 24 releases (24.10 to 24.12 at least) does not pass
           # --expose-gc on to the test files.
+          NODE_OPTIONS: --expose-gc
+      - run: pnpm run test:stress
+        env:
           NODE_OPTIONS: --expose-gc
 
   windows-install:
@@ -329,7 +378,7 @@ jobs:
     #   npm stage list @vlasky/fibers
     #   npm stage approve <stage-id>
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [prebuilds, prebuilds-windows, windows-prebuild-matrix, windows-install]
+    needs: [prebuilds, prebuilds-windows, windows-every-node, windows-cohorts, windows-install]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

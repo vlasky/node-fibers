@@ -192,6 +192,7 @@ jobs:
           node scripts/win-tls-table.mjs
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
+      - run: node --expose-gc scripts/fiber-workout.cjs
       - run: pnpm test
 
   update:

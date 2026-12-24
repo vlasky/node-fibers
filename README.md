@@ -503,9 +503,10 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs the suite on Node 24 and 26
 Windows and arm64 macOS for every push and pull request, and the stress pass on `v*` tags. Windows
 uses the newest Node 24 and 26 releases in the thread-local table, not the newest releases (a
 release not in the table would fail every run). On `v*` tags the Windows prebuilt binary of each
-ABI is also loaded by every `node.exe` in the table (the full suite with the newest of each major
-and one of each distinct layout), and the packed tarball is installed and tested from the
-installed package. GitHub's hosted
+ABI is also loaded by every `node.exe` of its major in the table, one after another in one job per
+ABI, each running `scripts/fiber-workout.cjs`; the full suite and the stress pass run with the
+newest 24.x and 26.x and with the newest release of each distinct thread-local layout; and the
+packed tarball is installed and tested from the installed package. GitHub's hosted
 macOS runners are often unavailable, so on branches and pull requests macOS is a separate,
 best-effort check (`.github/workflows/macos.yml`), and on `v*` tags the macOS jobs run on a
 maintainer's self-hosted Mac (label `fibers-release`), which pull requests never reach. It builds the
