@@ -80,7 +80,7 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
       - run: pnpm test
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows'
         run: pnpm run test:stress
 
   test:
@@ -104,7 +104,7 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
       - run: pnpm test
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows'
         run: pnpm run test:stress
 
   prebuilds:
@@ -150,7 +150,7 @@ jobs:
   prebuilds-windows:
     # One binary per ABI, built on a pinned image with the newest Node of that major in the table;
     # windows-prebuild-matrix then loads that same binary with every node.exe in the table.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows'
     needs: [lint, test, test-windows, windows-versions]
     strategy:
       matrix:
@@ -192,7 +192,7 @@ jobs:
     # The shipped Windows binary of each ABI with every node.exe in the table: the full suite with
     # the newest of each major and the newest of each distinct thread-local layout, a load and a
     # fiber with the others.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows'
     needs: [windows-versions, prebuilds-windows]
     strategy:
       fail-fast: false
@@ -236,8 +236,8 @@ jobs:
     # The packed tarball, installed on a fresh runner: the install must use the prebuilt binary
     # (no build/ directory, so no compiler was needed), and the suite runs from the installed
     # package.
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows-versions, prebuilds, prebuilds-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/feature/windows'
+    needs: [windows-versions, prebuilds-windows]
     strategy:
       fail-fast: false
       matrix:
