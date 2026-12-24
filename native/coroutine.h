@@ -25,6 +25,7 @@ class Coroutine {
 		struct { void* sptr; size_t ssze; } stack;  // the fiber stack's reserved range
 		static void __stdcall fiber_proc(void* that);
 		static Coroutine* make_root();
+		static void undo_root();
 #else
 		coro_context context;
 		coro_stack stack;

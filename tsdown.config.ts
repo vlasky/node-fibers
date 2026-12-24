@@ -1,4 +1,5 @@
-import { utimesSync } from "node:fs";
+import { existsSync, utimesSync } from "node:fs";
+import { join } from "node:path";
 import { defineConfig } from "tsdown";
 
 export default defineConfig({
@@ -14,8 +15,11 @@ export default defineConfig({
 	copy: { from: "src/index.esm.js", rename: "index.js" },
 	// The copy keeps src/index.esm.js's modification time where the OS preserves it (Windows),
 	// and test/helpers.mjs would then take dist/ for older than src/.
-	onSuccess() {
-		const now = new Date();
-		utimesSync("dist/index.js", now, now);
+	onSuccess(config) {
+		const copy = join(config.outDir, "index.js");
+		if (existsSync(copy)) {
+			const now = new Date();
+			utimesSync(copy, now, now);
+		}
 	},
 });

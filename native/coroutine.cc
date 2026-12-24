@@ -50,6 +50,9 @@ struct ThreadState {
 	vector<Coroutine*> released;    // finished, stack pages released (same address)
 	vector<Coroutine*> all;  // every coroutine created on this thread (freed at shutdown)
 	Coroutine* release_me = NULL;
+#if defined(_WIN32)
+	Coroutine* root = NULL;  // the thread's own fiber, once fibers converted the thread
+#endif
 };
 thread_local ThreadState tl;
 
@@ -149,7 +152,7 @@ std::string Coroutine::init(v8::Isolate* isolate) {
 	}
 	// Another component converted this thread to a fiber: fibers would share the thread's fiber
 	// with it and could not convert it back at shutdown. Not supported.
-	if (tl.current == NULL && IsThreadAFiber()) {
+	if (tl.root == NULL && IsThreadAFiber()) {
 		return "this thread is already a Windows fiber (converted by the embedder or another addon)";
 	}
 	return fibers::InitTls(isolate);
@@ -165,14 +168,10 @@ void Coroutine::shutdown() {
 	tl.fiber_pool.clear();
 	tl.released.clear();
 	tl.release_me = NULL;
-	Coroutine* root = tl.current;
-	if (root != NULL && root->fiber_handle == GetCurrentFiber()) {
-		if (root->converted) {
-			(void)ConvertFiberToThread();
-		}
-		delete root;
-		tl.current = NULL;
-		tl_central_stack_size = 0;
+	// The root has its own field: reached off the root (not expected), tl.current could name a
+	// coroutine freed above. Then the thread stays converted and the root is kept.
+	if (tl.root != NULL && tl.root->fiber_handle == GetCurrentFiber()) {
+		undo_root();
 	}
 }
 
@@ -201,6 +200,17 @@ Coroutine* Coroutine::make_root() {
 		return NULL;
 	}
 	return root;
+}
+
+// Converts the thread back and frees the root. Only on the root, with no other coroutine left.
+void Coroutine::undo_root() {
+	if (tl.root->converted) {
+		(void)ConvertFiberToThread();
+	}
+	delete tl.root;
+	tl.root = NULL;
+	tl.current = NULL;
+	tl_central_stack_size = 0;
 }
 
 size_t Coroutine::central_stack_size() {
@@ -353,9 +363,9 @@ Coroutine* Coroutine::create_fiber(entry_t* entry, void* arg) {
 	}
 	any_created.store(true);
 #if defined(_WIN32)
-	if (tl.current == NULL) {
-		tl.current = make_root();
-		if (tl.current == NULL) {
+	if (tl.root == NULL) {
+		tl.root = tl.current = make_root();
+		if (tl.root == NULL) {
 			return NULL;
 		}
 	}
@@ -363,6 +373,12 @@ Coroutine* Coroutine::create_fiber(entry_t* entry, void* arg) {
 	Coroutine* coro = new Coroutine(*entry, arg);
 	if (!coro->allocate_stack()) {
 		delete coro;
+#if defined(_WIN32)
+		// The first fiber of this thread failed: leave the thread as it was.
+		if (tl.all.empty() && tl.current == tl.root) {
+			undo_root();
+		}
+#endif
 		return NULL;
 	}
 	fibers::InitTls(&coro->fls_data, coro->top());
@@ -389,8 +405,7 @@ static void no_huge_pages(coro_stack& stack) {
 // switch. Fails if Windows can't create it, or if it lies too low in the address space for V8's
 // central-stack check (high_enough).
 bool Coroutine::allocate_stack() {
-	long n = ++creates;
-	if (fail_create_at != 0 && n == fail_create_at) {
+	if (fail_create_at != 0 && ++creates == fail_create_at) {
 		return false;
 	}
 	fiber_handle = CreateFiberEx(kStackCommit, stack_size * sizeof(void*), FIBER_FLAG_FLOAT_SWITCH,

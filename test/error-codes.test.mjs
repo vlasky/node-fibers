@@ -196,6 +196,25 @@ describe("ERR_FIBER_STACK_ALLOC", () => {
 	);
 
 	test(
+		"Windows: when the first fiber can't be created, the thread is left as it was and the next Fiber.run works",
+		windowsOnly,
+		async () => {
+			const result = await runChild("fixture-error-codes.mjs", {
+				caseName: "win-fail-first",
+				env: { FIBERS_TEST_FAIL: "create:1" },
+			});
+			assertCleanExit(result, "win-fail-first");
+			const [failure] = result.reports;
+			expectReported(failure, {
+				code: "ERR_FIBER_STACK_ALLOC",
+				name: "RangeError",
+			});
+			assert.equal(failure.value, 2);
+			assert.equal(failure.stats.fibersCreated, 1);
+		},
+	);
+
+	test(
 		"Windows: Fiber.run rejects when the thread can't become a fiber",
 		windowsOnly,
 		async () => {
