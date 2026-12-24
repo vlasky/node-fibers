@@ -299,7 +299,7 @@ describe("loading the package on Windows", {
 			join(rootDir, "native", "win_tls_table.h"),
 			"utf8",
 		);
-		const m = /\{"v26\.15\.0", "([0-9A-F-]{36})", (\d+)\}/.exec(header);
+		const m = /\{"v26\.15\.0", "([0-9A-F-]{36})", (\d+),/.exec(header);
 		assert.ok(m?.[1].startsWith(refused), "the table refuses that build");
 		const [d1, d2, d3, d4, d5] = m[1].split("-");
 		const node = await patchedNode((buf, img, DIR) => {
