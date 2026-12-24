@@ -77,13 +77,18 @@ jobs:
           path: prebuilds/
           if-no-files-found: error
 
-  publish:
+  stage:
+    # npm trusted publishing (OIDC): no token is stored. The package's trusted publisher on
+    # npmjs.com names this repository and this workflow file (ci.yml). The staged version is not
+    # public until a maintainer approves it, with 2FA:
+    #   npm stage list @vlasky/fibers
+    #   npm stage approve <stage-id>
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [prebuilds]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write # npm provenance
+      id-token: write # OIDC for trusted publishing, and provenance
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -91,9 +96,11 @@ jobs:
           version: 10
       - uses: actions/setup-node@v7
         with:
+          # Trusted publishing needs npm 11.5.1 or newer; Node 24 ships npm 11.
+          # No registry-url: with it, setup-node writes an .npmrc that sends a placeholder
+          # NODE_AUTH_TOKEN, and npm then uses that instead of OIDC.
           node-version: 24
           cache: pnpm
-          registry-url: https://registry.npmjs.org
       - name: The tag matches package.json's version
         run: |
           version="$(node -p 'require("./package.json").version')"
@@ -113,6 +120,5 @@ jobs:
           find prebuilds -name fibers.node | sort
           test "$(find prebuilds -name fibers.node | wc -l)" -eq 4
           node scripts/check-prebuilds.mjs
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - run: npm --version
+      - run: npm stage publish --provenance --access public --loglevel verbose

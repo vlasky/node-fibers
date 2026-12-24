@@ -443,7 +443,9 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs the suite on Node 24 and 26
 arm64 macOS for every push and pull request, and the stress pass on `v*` tags. It builds the
 prebuilt binaries on Ubuntu 22.04 and macOS, and `scripts/check-prebuilds.mjs` fails the run if
 they need a newer glibc, libstdc++ or macOS than [Requirements](#requirements) names. Pushing a
-`v*` tag that matches `package.json`'s version publishes to npm, with provenance.
+`v*` tag that matches `package.json`'s version stages the release on npm through trusted
+publishing, with provenance; it becomes public once a maintainer approves it
+(`npm stage approve`).
 
 ## License
 
