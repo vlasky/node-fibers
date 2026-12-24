@@ -1,169 +1,755 @@
-// SPIKE: extracts the thread-local table of the running node.exe from its PDB
-// (https://nodejs.org/dist/<version>/win-x64/node_pdb.zip) with llvm-pdbutil, and
-// writes native/win-tls/<version>-tls.tsv and its entry in builds.json. Then run
-// scripts/win-tls-table.mjs to regenerate native/win_tls_table.h.
+#!/usr/bin/env node
+// Extracts the thread-local layout of an official Windows x64 node.exe from its PDB and writes
+// native/win-tls/<version>.json, from which scripts/win-tls-table.mjs generates
+// native/win_tls_table.h (compiled into the addon).
 //
-// Usage: node scripts/win-tls-from-pdb.mjs [path/to/node.pdb]
-// Needs llvm-pdbutil on PATH (GitHub's Windows images have it in C:\Program Files\LLVM\bin)
-// and tar (Windows 10+ ships bsdtar, which reads zip).
+//   node scripts/win-tls-from-pdb.mjs --version v26.15.1            download, verify, extract
+//   node scripts/win-tls-from-pdb.mjs --version v26.15.1 --check    compare with the committed file
+//   node scripts/win-tls-from-pdb.mjs --version v26.15.1 --exe node.exe --pdb node.pdb
+//        (local files; no download and no checksum verification: development only)
+//   options: --pdbutil <path to llvm-pdbutil>  --out <dir>  --keep (keep the downloads)
+//
+// Downloads (each verified against the release's SHASUMS256.txt before it is opened):
+// node-<version>-win-x64.zip (its node.exe is what the zip, the 7z, the MSI and most installers
+// ship), win-x64/node_pdb.zip, and the standalone win-x64/node.exe, whose build identity is
+// recorded too: for v26.15.0 it is a different build without a published PDB
+// (nodejs/build#4591), which the table then refuses by GUID.
+//
+// Fails closed: any llvm-pdbutil error or unparsed output, a PDB that does not match node.exe, a
+// thread-local whose size can't be resolved from the PDB's type records, overlapping or
+// conflicting records, or bytes of the TLS template that no record names and that are not
+// explained by the rules below stop it with an error. Runs on Linux, macOS and Windows; needs
+// llvm-pdbutil and, for downloads, unzip (tar on Windows).
+
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
+import { codeView, parsePe, tlsDirectory } from "./pe.mjs";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const version = process.version;
+const root = path.join(import.meta.dirname, "..");
 
-// --- node.exe: CodeView GUID/age and TLS directory --------------------------
-const exe = readFileSync(process.execPath);
-const pe = exe.readUInt32LE(0x3c);
-if (exe.readUInt32LE(pe) !== 0x4550) throw new Error("not a PE file");
-const nsect = exe.readUInt16LE(pe + 6);
-const optSize = exe.readUInt16LE(pe + 20);
-const opt = pe + 24;
-if (exe.readUInt16LE(opt) !== 0x20b) throw new Error("not PE32+");
-const imageBase = exe.readBigUInt64LE(opt + 24);
-const dir = (i) => ({
-	rva: exe.readUInt32LE(opt + 112 + i * 8),
-	size: exe.readUInt32LE(opt + 112 + i * 8 + 4),
-});
-const sections = [];
-for (let i = 0; i < nsect; i++) {
-	const s = opt + optSize + i * 40;
-	sections.push({
-		name: exe.toString("latin1", s, s + 8).replace(/\0+$/, ""),
-		vsize: exe.readUInt32LE(s + 8),
-		rva: exe.readUInt32LE(s + 12),
-		rawSize: exe.readUInt32LE(s + 16),
-		raw: exe.readUInt32LE(s + 20),
-	});
+function fail(message) {
+	console.error(`win-tls-from-pdb: ${message}`);
+	process.exit(1);
 }
-const off = (rva) => {
-	const s = sections.find(
-		(x) => rva >= x.rva && rva < x.rva + Math.max(x.vsize, x.rawSize),
-	);
-	if (!s) throw new Error(`RVA ${rva.toString(16)} not in a section`);
-	return rva - s.rva + s.raw;
+
+// --- arguments -----------------------------------------------------------------------------------
+
+const args = process.argv.slice(2);
+const opt = (name) => {
+	const i = args.indexOf(name);
+	if (i < 0) return undefined;
+	const v = args[i + 1];
+	if (v === undefined || v.startsWith("--")) fail(`${name} needs a value`);
+	return v;
 };
-let guid = "";
-let age = 0;
-{
-	const d = dir(6);
-	for (let p = off(d.rva); p < off(d.rva) + d.size; p += 28) {
-		if (exe.readUInt32LE(p + 12) !== 2) continue; // IMAGE_DEBUG_TYPE_CODEVIEW
-		const cv = exe.readUInt32LE(p + 24);
-		if (exe.toString("latin1", cv, cv + 4) !== "RSDS") continue;
-		const h = (n, w) => n.toString(16).toUpperCase().padStart(w, "0");
-		const g = cv + 4;
-		const d4 = [...exe.subarray(g + 8, g + 16)].map((b) => h(b, 2)).join("");
-		guid = `${h(exe.readUInt32LE(g), 8)}-${h(exe.readUInt16LE(g + 4), 4)}-${h(exe.readUInt16LE(g + 6), 4)}-${d4.slice(0, 4)}-${d4.slice(4)}`;
-		age = exe.readUInt32LE(cv + 20);
-	}
-}
-const tlsDir = off(dir(9).rva);
-const tlsStart = exe.readBigUInt64LE(tlsDir);
-const tlsEnd = exe.readBigUInt64LE(tlsDir + 8);
-const zeroFill = exe.readUInt32LE(tlsDir + 32);
-const templateSize = Number(tlsEnd - tlsStart) + zeroFill;
-const tlsSectIndex =
-	sections.findIndex((s) => BigInt(s.rva) + imageBase === tlsStart) + 1;
-console.log(
-	`node.exe ${version}: GUID ${guid} age ${age}, TLS template ${templateSize} bytes, starts section ${tlsSectIndex} (${sections[tlsSectIndex - 1]?.name})`,
-);
-if (tlsSectIndex === 0)
-	throw new Error("the TLS template does not start a section");
+const version = opt("--version");
+const exeArg = opt("--exe");
+const pdbArg = opt("--pdb");
+const pdbutil = opt("--pdbutil") ?? "llvm-pdbutil";
+const outDir = opt("--out") ?? path.join(root, "native", "win-tls");
+const check = args.includes("--check");
+const keep = args.includes("--keep");
 
-// --- PDB ---------------------------------------------------------------------
-let pdb = process.argv[2];
-if (!pdb) {
-	const tmp = mkdtempSync(join(tmpdir(), "node-pdb-"));
-	const url = `https://nodejs.org/dist/${version}/win-x64/node_pdb.zip`;
-	console.log(`downloading ${url}`);
-	const res = await fetch(url);
-	if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
-	writeFileSync(
-		join(tmp, "node_pdb.zip"),
-		Buffer.from(await res.arrayBuffer()),
-	);
-	const r = spawnSync("tar", ["-xf", "node_pdb.zip"], {
-		cwd: tmp,
-		stdio: "inherit",
-	});
-	if (r.status !== 0) throw new Error("tar -xf node_pdb.zip failed");
-	pdb = join(tmp, "node.pdb");
+if (!version || !/^v\d+\.\d+\.\d+$/.test(version)) {
+	fail("--version vX.Y.Z is required");
 }
-const summary = spawnSync("llvm-pdbutil", ["dump", "-summary", pdb], {
-	encoding: "utf8",
-});
-if (summary.status !== 0)
-	throw new Error(`llvm-pdbutil -summary: ${summary.stderr}`);
-const pdbGuid = /GUID: \{([0-9A-F-]+)\}/i
-	.exec(summary.stdout)?.[1]
-	?.toUpperCase();
-const pdbAge = Number(/Age: (\d+)/.exec(summary.stdout)?.[1]);
-console.log(`node.pdb: GUID ${pdbGuid} age ${pdbAge}`);
-if (pdbGuid !== guid || pdbAge !== age)
-	throw new Error("the PDB does not match node.exe");
+if ((exeArg === undefined) !== (pdbArg === undefined)) {
+	fail("--exe and --pdb go together");
+}
 
-// Thread-locals: S_GTHREAD32 / S_LTHREAD32 in the globals stream and in the module
-// streams (function-local statics, file-local variables), deduplicated.
-async function threadRecords(args) {
-	const out = [];
-	const child = spawn("llvm-pdbutil", ["dump", ...args, pdb]);
-	let pending = null;
-	for await (const line of createInterface({ input: child.stdout })) {
-		if (pending) {
-			const m = /type = (\S+) \((.*)\), addr = (\d+):(\d+)/.exec(line);
-			if (m)
-				out.push({
-					kind: pending.kind,
-					name: pending.name,
-					type: m[2],
-					sect: Number(m[3]),
-					off: Number(m[4]),
-				});
-			pending = null;
-		}
-		const m = /S_([GL])THREAD32 \[size = \d+\] `(.*)`$/.exec(line);
-		if (m) pending = { kind: m[1], name: m[2] };
-	}
-	return out;
-}
-const t0 = Date.now();
-const recs = [
-	...(await threadRecords(["-globals"])),
-	...(await threadRecords(["-symbols"])),
+// --- bytes of the TLS template that no symbol record names -------------------------------------
+//
+// lld writes S_GTHREAD32 / S_LTHREAD32 records for the thread-locals that have debug info, but not
+// for every byte of .tls: compiler-generated guards, Rust std's thread-locals and some Abseil ones
+// have none. Every such region must be explained by one of these rules, else generation stops.
+// The names given to them are classified by kRules in native/tls.cc like any other name.
+//
+// - Module libcmt!tlssup: the CRT's _tls_start / _tls_end markers (tlssup.c), one byte each, at
+//   the template's start and end. Never read or written.
+// - A 1-byte region of the module that owns the preceding named thread-local, with nothing of
+//   another module in between: the initialisation guard clang emits for a thread-local with a
+//   dynamic initialiser. Named "guard variable for <that variable>", as Itanium demangling names
+//   it on Linux.
+// - Alignment padding inside one contribution: a gap between two named variables shorter than
+//   the alignment the second can have (the largest power of two up to 16 dividing its offset, and
+//   no more than its size). No entry.
+// - Modules whose thread-locals are classified "leave" on every platform (Linux names them:
+//   absl::*, Rust's std::*): named "<module>::(unnamed)".
+const UNNAMED_MODULES = [
+	{ lib: /^abseil$/, obj: /^/ },
+	{ lib: /^node_crates$/, obj: /^std-[0-9a-f]+\./ },
 ];
-console.log(
-	`${recs.length} thread-local records in ${((Date.now() - t0) / 1000).toFixed(0)} s`,
-);
-const seen = new Map();
-for (const r of recs) {
-	if (r.sect !== tlsSectIndex)
-		throw new Error(`${r.name} is in section ${r.sect}, not .tls`);
-	seen.set(`${r.off}\t${r.name}`, r);
+
+// --- helpers -------------------------------------------------------------------------------------
+
+const sha256File = (file) =>
+	new Promise((resolve, reject) => {
+		const h = createHash("sha256");
+		fs.createReadStream(file)
+			.on("data", (d) => h.update(d))
+			.on("end", () => resolve(h.digest("hex")))
+			.on("error", reject);
+	});
+
+/** Runs llvm-pdbutil, calling onLine for each stdout line; fails on a non-zero exit or stderr. */
+async function pdbutilLines(argv, onLine) {
+	const child = spawn(pdbutil, argv, { stdio: ["ignore", "pipe", "pipe"] });
+	let stderr = "";
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (d) => {
+		stderr += d;
+	});
+	const exited = new Promise((resolve, reject) => {
+		child.on("error", reject);
+		child.on("close", (code, signal) => resolve({ code, signal }));
+	});
+	for await (const line of createInterface({ input: child.stdout })) {
+		onLine(line);
+	}
+	const { code, signal } = await exited;
+	if (code !== 0 || signal !== null || stderr.trim() !== "") {
+		fail(
+			`${pdbutil} ${argv.join(" ")} failed (exit ${code}${signal ? `, ${signal}` : ""}): ${stderr.trim()}`,
+		);
+	}
 }
-const rows = [...seen.values()].sort(
-	(a, b) => a.off - b.off || a.name.localeCompare(b.name),
-);
-const tsv = rows
-	.map(
-		(r) =>
-			`${String(r.sect).padStart(4, "0")}:0x${r.off.toString(16).padStart(4, "0")}\t${r.kind}\t${r.type}\t${r.name}`,
-	)
-	.join("\n");
-writeFileSync(join(root, `native/win-tls/${version}-tls.tsv`), `${tsv}\n`);
-const buildsPath = join(root, "native/win-tls/builds.json");
-const builds = JSON.parse(readFileSync(buildsPath, "utf8")).filter(
-	(b) => b.version !== version,
-);
-builds.push({ version, guid, age, templateSize });
-builds.sort((a, b) =>
-	a.version.localeCompare(b.version, undefined, { numeric: true }),
-);
-writeFileSync(buildsPath, `${JSON.stringify(builds, null, "\t")}\n`);
+
+async function pdbutilText(argv) {
+	const lines = [];
+	await pdbutilLines(argv, (l) => lines.push(l));
+	return lines;
+}
+
+async function download(url, file) {
+	const res = await fetch(url);
+	if (!res.ok) fail(`${url}: HTTP ${res.status}`);
+	const out = fs.createWriteStream(file);
+	for await (const chunk of res.body) {
+		if (!out.write(chunk)) await new Promise((r) => out.once("drain", r));
+	}
+	await new Promise((resolve, reject) => {
+		out.end((err) => (err ? reject(err) : resolve()));
+	});
+}
+
+function unzip(zip, member, dir) {
+	const r =
+		process.platform === "win32"
+			? spawnSync("tar", ["-xf", zip, "-C", dir, member], { stdio: "inherit" })
+			: spawnSync("unzip", ["-q", "-o", zip, member, "-d", dir], {
+					stdio: "inherit",
+				});
+	if (r.status !== 0) fail(`extracting ${member} from ${zip} failed`);
+	const file = path.join(dir, member);
+	if (!fs.existsSync(file)) fail(`${member} not found in ${zip}`);
+	return file;
+}
+
+const hex = (n) => `0x${n.toString(16)}`;
+
+// --- inputs --------------------------------------------------------------------------------------
+
+let tmp;
+let exePath = exeArg;
+let pdbPath = pdbArg;
+const source = {};
+let standalone;
+
+if (exePath === undefined) {
+	tmp = fs.mkdtempSync(path.join(os.tmpdir(), `win-tls-${version}-`));
+	process.on("exit", () => {
+		if (tmp && !keep) fs.rmSync(tmp, { recursive: true, force: true });
+	});
+	const base = `https://nodejs.org/dist/${version}`;
+	const shasumsRes = await fetch(`${base}/SHASUMS256.txt`);
+	if (!shasumsRes.ok) {
+		fail(`${base}/SHASUMS256.txt: HTTP ${shasumsRes.status}`);
+	}
+	const shasums = new Map(
+		(await shasumsRes.text())
+			.split("\n")
+			.map((l) => /^([0-9a-f]{64}) {2}(\S+)$/.exec(l.trim()))
+			.filter(Boolean)
+			.map((m) => [m[2], m[1]]),
+	);
+	const fetchVerified = async (name) => {
+		const want = shasums.get(name);
+		if (!want) fail(`${name} is not listed in ${version}'s SHASUMS256.txt`);
+		const file = path.join(tmp, name.replaceAll("/", "_"));
+		await download(`${base}/${name}`, file);
+		const got = await sha256File(file);
+		if (got !== want) {
+			fail(`${name}: SHA-256 ${got}, SHASUMS256.txt says ${want}`);
+		}
+		return { file, sha256: got };
+	};
+	const zipName = `node-${version}-win-x64.zip`;
+	const zip = await fetchVerified(zipName);
+	const pdbZip = await fetchVerified("win-x64/node_pdb.zip");
+	const exe1 = await fetchVerified("win-x64/node.exe");
+	exePath = unzip(zip.file, `node-${version}-win-x64/node.exe`, tmp);
+	fs.rmSync(zip.file);
+	pdbPath = unzip(pdbZip.file, "node.pdb", tmp);
+	fs.rmSync(pdbZip.file);
+	source.zip = zipName;
+	source.zipSha256 = zip.sha256;
+	source.pdbZipSha256 = pdbZip.sha256;
+	const sa = codeView(parsePe(fs.readFileSync(exe1.file)));
+	if (!sa) fail("win-x64/node.exe has no CodeView record");
+	standalone = { sha256: exe1.sha256, guid: sa.guid, age: sa.age };
+	fs.rmSync(exe1.file);
+}
+
+// --- node.exe ------------------------------------------------------------------------------------
+
+const exeBuf = fs.readFileSync(exePath);
+const img = parsePe(exeBuf);
+const cv = codeView(img);
+if (!cv) fail("node.exe has no CodeView record");
+const tls = tlsDirectory(img);
+if (!tls) fail("node.exe has no TLS directory");
+source.exeSha256 = createHash("sha256").update(exeBuf).digest("hex");
 console.log(
-	`wrote native/win-tls/${version}-tls.tsv (${rows.length} variables) and builds.json`,
+	`node.exe ${version}: GUID ${cv.guid} age ${cv.age}, TLS template ${tls.templateSize} bytes ` +
+		`(${tls.rawSize} + ${tls.zeroFill} zero fill), section ${tls.section.index} (${tls.section.name})`,
 );
+if (standalone) {
+	standalone.sameBuild =
+		standalone.guid === cv.guid && standalone.age === cv.age;
+	console.log(
+		`win-x64/node.exe: GUID ${standalone.guid} age ${standalone.age}` +
+			(standalone.sameBuild
+				? " (the same build)"
+				: " (A DIFFERENT BUILD, whose PDB is not published: refused)"),
+	);
+}
+
+// --- PDB: identity -------------------------------------------------------------------------------
+
+{
+	const summary = (await pdbutilText(["dump", "-summary", pdbPath])).join("\n");
+	const pdbGuid = /GUID: \{([0-9A-F-]+)\}/i.exec(summary)?.[1]?.toUpperCase();
+	const pdbAge = Number(/\bAge: (\d+)/.exec(summary)?.[1]);
+	if (pdbGuid !== cv.guid || pdbAge !== cv.age) {
+		fail(`node.pdb (GUID ${pdbGuid}, age ${pdbAge}) does not match node.exe`);
+	}
+}
+
+// --- PDB: modules --------------------------------------------------------------------------------
+
+// Module index -> { index, name, objPath, lib, obj, key }. key ("<lib>!<obj>") names a module the
+// same way in LTO builds (node.exe.lto.<lib>.lib<obj>.obj) and others (../obj/.../<obj>.obj in
+// <lib>.lib).
+const modules = new Map();
+{
+	let cur;
+	for (const line of await pdbutilText(["dump", "-modules", pdbPath])) {
+		let m = /^\s*Mod (\d+) \| `(.*)`:\s*$/.exec(line);
+		if (m) {
+			cur = { index: Number(m[1]), name: m[2] };
+			if (modules.has(cur.index)) fail(`module ${cur.index} listed twice`);
+			modules.set(cur.index, cur);
+			continue;
+		}
+		m = /^\s*Obj: `(.*)`:\s*$/.exec(line);
+		if (m) {
+			if (!cur || cur.objPath !== undefined) {
+				fail(`unexpected modules line: ${line}`);
+			}
+			cur.objPath = m[1];
+			continue;
+		}
+		m = /^\s*debug stream: (\d+),/.exec(line);
+		if (m) {
+			if (!cur || cur.debugStream !== undefined) {
+				fail(`unexpected modules line: ${line}`);
+			}
+			cur.debugStream = Number(m[1]);
+		}
+	}
+	if (modules.size === 0) fail("no modules in the PDB");
+	const base = (p) => p.split(/[\\/]/).pop();
+	for (const mod of modules.values()) {
+		if (mod.objPath === undefined || mod.debugStream === undefined) {
+			fail(`module ${mod.index}: no Obj or debug stream line`);
+		}
+		const lto = /node\.exe\.lto\.([^.\\/]+)\.(?:lib)?([^\\/]+)\.obj$/i.exec(
+			mod.name,
+		);
+		if (lto) {
+			mod.lib = lto[1];
+			mod.obj = lto[2];
+		} else {
+			mod.lib = base(mod.objPath).replace(/\.lib$/i, "");
+			mod.obj = base(mod.name).replace(/\.(obj|o)$/i, "");
+		}
+		mod.key = `${mod.lib}!${mod.obj}`;
+	}
+}
+
+// --- PDB: section contributions to the TLS template ----------------------------------------------
+
+const contribs = [];
+{
+	const lines = await pdbutilText(["dump", "-section-contribs", pdbPath]);
+	for (let i = 0; i < lines.length; i++) {
+		const m =
+			/^\s*SC\[(.*?)\]\s*\| mod = (\d+), (\d{4}):(\d+), size = (\d+), data crc = \d+, reloc crc = \d+\s*$/.exec(
+				lines[i],
+			);
+		if (!m) {
+			if (/\bSC\[/.test(lines[i])) fail(`unparsed contribution: ${lines[i]}`);
+			continue;
+		}
+		if (Number(m[3]) !== tls.section.index) continue;
+		if (m[1] !== ".tls") fail(`contribution to the TLS section named ${m[1]}`);
+		const mod = modules.get(Number(m[2]));
+		if (!mod) fail(`contribution of unknown module ${m[2]}`);
+		contribs.push({ mod, offset: Number(m[4]), size: Number(m[5]) });
+	}
+	contribs.sort((a, b) => a.offset - b.offset);
+	if (contribs.length === 0) fail("no contributions to the TLS section");
+	for (let i = 0; i < contribs.length; i++) {
+		const c = contribs[i];
+		// The CRT's _tls_end marker sits just past the template.
+		const endMarker = c.mod.key === "libcmt!tlssup" && c.offset === tls.rawSize;
+		if (c.size === 0) fail(`empty contribution at ${hex(c.offset)}`);
+		if (c.offset + c.size > tls.templateSize && !endMarker) {
+			fail(`contribution at ${hex(c.offset)} ends past the TLS template`);
+		}
+		if (i > 0 && c.offset < contribs[i - 1].offset + contribs[i - 1].size) {
+			fail(`contributions overlap at ${hex(c.offset)}`);
+		}
+	}
+}
+const contribAt = (offset) =>
+	contribs.find((c) => offset >= c.offset && offset < c.offset + c.size);
+
+// --- PDB: thread-local symbol records ------------------------------------------------------------
+
+const records = [];
+const PROC_KINDS = new Set([
+	"S_GPROC32",
+	"S_LPROC32",
+	"S_GPROC32_ID",
+	"S_LPROC32_ID",
+	"S_LPROC32_DPC",
+	"S_LPROC32_DPC_ID",
+]);
+
+/** Every record of a symbol dump is parsed; S_GTHREAD32/S_LTHREAD32 are collected. */
+async function scanSymbols(argv, stream) {
+	let mod = null;
+	let rec = null; // the record whose continuation lines follow
+	let pendingThread = null;
+	const scopes = []; // enclosing scopes in the current module: { end, name, kind }
+	let lineNo = 0;
+	let headers = 0;
+	await pdbutilLines(argv, (line) => {
+		lineNo++;
+		if (pendingThread) {
+			const m =
+				/^\s+type = (0x[0-9A-F]+) \((.*)\), addr = (\d{4}):(\d+)\s*$/.exec(
+					line,
+				);
+			if (!m) fail(`unparsed thread-local record (${stream}): ${line}`);
+			records.push({
+				...pendingThread,
+				type: Number.parseInt(m[1], 16),
+				sect: Number(m[3]),
+				offset: Number(m[4]),
+			});
+			pendingThread = null;
+			return;
+		}
+		let m = /^\s*Mod (\d+) \| `(.*)`:\s*$/.exec(line);
+		if (m) {
+			mod = modules.get(Number(m[1]));
+			if (!mod) fail(`symbols of unknown module ${m[1]}`);
+			scopes.length = 0;
+			rec = null;
+			return;
+		}
+		m = /^\s*(\d+) \| (S_[A-Z0-9_]+) \[size = (\d+)\](.*)$/.exec(line);
+		if (m) {
+			headers++;
+			const offset = Number(m[1]);
+			while (scopes.length > 0 && scopes[scopes.length - 1].end < offset) {
+				scopes.pop();
+			}
+			rec = { offset, kind: m[2], rest: m[4] };
+			if (m[2] === "S_GTHREAD32" || m[2] === "S_LTHREAD32") {
+				const n = /^ `(.*)`$/.exec(m[4]);
+				if (!n) fail(`unparsed thread-local record name (${stream}): ${line}`);
+				const proc = [...scopes].reverse().find((s) => PROC_KINDS.has(s.kind));
+				pendingThread = {
+					kind: m[2],
+					name: n[1],
+					stream,
+					mod: stream === "module" ? mod : null,
+					proc: proc ? proc.name : null,
+				};
+			}
+			return;
+		}
+		// A module without debug info (Rust crates): no symbols, so its contributions to the
+		// template must be explained as unnamed bytes below.
+		m =
+			/^\s*Error loading module stream (\d+)\.\s+The specified stream could not be loaded\. Module stream not present\s*$/.exec(
+				line,
+			);
+		if (m) {
+			if (mod?.debugStream !== 0xffff) {
+				fail(`llvm-pdbutil: ${line.trim()} (${stream})`);
+			}
+			return;
+		}
+		if (rec && /^\s+\S/.test(line)) {
+			const s = /^\s+parent = (\d+), end = (\d+)/.exec(line);
+			if (s) {
+				const n = /^ `(.*)`$/.exec(rec.rest);
+				scopes.push({ end: Number(s[2]), kind: rec.kind, name: n ? n[1] : "" });
+			}
+			return;
+		}
+		if (
+			line.trim() === "" ||
+			/^\s*(=+|Symbols|Global Symbols|Records|Empty)?\s*$/.test(line)
+		) {
+			return;
+		}
+		fail(`unexpected llvm-pdbutil output (${stream}, line ${lineNo}): ${line}`);
+	});
+	if (pendingThread) fail(`truncated thread-local record (${stream})`);
+	if (headers === 0) fail(`no symbol records in ${stream}`);
+}
+
+const t0 = Date.now();
+await scanSymbols(["dump", "-globals", pdbPath], "globals");
+await scanSymbols(["dump", "-symbols", pdbPath], "module");
+console.log(
+	`${records.length} thread-local records in ${((Date.now() - t0) / 1000).toFixed(0)} s`,
+);
+
+// --- PDB: type sizes (TPI stream) ----------------------------------------------------------------
+
+// CodeView primitive types (type index < 0x1000): mode in bits 8-11, kind in bits 0-7.
+const PRIMITIVE_SIZE = new Map([
+	// char, unsigned char, int8, uint8, narrow char, char8_t
+	[0x10, 1],
+	[0x20, 1],
+	[0x68, 1],
+	[0x69, 1],
+	[0x70, 1],
+	[0x7c, 1],
+	// short, unsigned short, int16, uint16, wchar_t, char16_t
+	[0x11, 2],
+	[0x21, 2],
+	[0x72, 2],
+	[0x73, 2],
+	[0x71, 2],
+	[0x7a, 2],
+	// long, unsigned long, int32, uint32, char32_t
+	[0x12, 4],
+	[0x22, 4],
+	[0x74, 4],
+	[0x75, 4],
+	[0x7b, 4],
+	// __int64, unsigned __int64, int64, uint64
+	[0x13, 8],
+	[0x23, 8],
+	[0x76, 8],
+	[0x77, 8],
+	// bool (8 to 64 bits)
+	[0x30, 1],
+	[0x31, 2],
+	[0x32, 4],
+	[0x33, 8],
+	// float, double
+	[0x40, 4],
+	[0x41, 8],
+]);
+
+function primitiveSize(ti) {
+	const mode = (ti >> 8) & 0xf;
+	if (ti > 0xfff) return undefined;
+	if (mode === 6) return 8; // 64-bit pointer
+	if (mode !== 0) return undefined;
+	return PRIMITIVE_SIZE.get(ti & 0xff);
+}
+
+/** Type index -> size in bytes, from the type records (forward references followed). */
+async function resolveSizes(indices) {
+	const info = new Map(); // index -> { size } | { follow }
+	let todo = [...new Set(indices)].filter((ti) => ti >= 0x1000);
+	for (let round = 0; todo.length > 0; round++) {
+		if (round > 20) fail("type resolution does not converge");
+		const lines = await pdbutilText([
+			"dump",
+			"-types",
+			...todo.map((ti) => `-type-index=${hex(ti)}`),
+			pdbPath,
+		]);
+		const recs = new Map();
+		let cur;
+		for (const line of lines) {
+			const m = /^\s*(0x[0-9A-F]+) \| (LF_[A-Z0-9_]+) \[size = \d+\]/.exec(
+				line,
+			);
+			if (m) {
+				cur = { kind: m[2], text: line };
+				recs.set(Number.parseInt(m[1], 16), cur);
+			} else if (cur && /^\s+\S/.test(line)) {
+				cur.text += `\n${line}`;
+			}
+		}
+		const next = [];
+		for (const ti of todo) {
+			const r = recs.get(ti);
+			if (!r) fail(`type ${hex(ti)} not found in the TPI stream`);
+			let follow;
+			let size;
+			const num = (re) => {
+				const x = re.exec(r.text);
+				if (!x) fail(`unparsed type record: ${r.text}`);
+				return x[1].startsWith("0x") ? Number.parseInt(x[1], 16) : Number(x[1]);
+			};
+			switch (r.kind) {
+				case "LF_POINTER":
+					if (
+						!/mode = (pointer|lvalue ref|rvalue ref), opts = [^,]*, kind = ptr64/.test(
+							r.text,
+						)
+					) {
+						fail(`unsupported pointer type: ${r.text}`);
+					}
+					size = 8;
+					break;
+				case "LF_STRUCTURE":
+				case "LF_CLASS":
+				case "LF_UNION":
+				case "LF_INTERFACE":
+					if (/forward ref \(-> 0x/.test(r.text)) {
+						follow = num(/forward ref \(-> (0x[0-9A-F]+)\)/);
+					} else if (/forward ref/.test(r.text)) {
+						fail(`unresolved forward reference: ${r.text}`);
+					} else {
+						size = num(/sizeof (\d+)/);
+					}
+					break;
+				case "LF_MODIFIER":
+					follow = num(/referent = (0x[0-9A-F]+)/);
+					break;
+				case "LF_ENUM":
+					follow = num(/underlying type: (0x[0-9A-F]+)/);
+					break;
+				case "LF_ARRAY":
+					size = num(/size: (\d+),/);
+					break;
+				default:
+					fail(`unsupported type record for a thread-local: ${r.text}`);
+			}
+			info.set(ti, follow !== undefined ? { follow } : { size });
+			if (follow !== undefined && follow >= 0x1000 && !info.has(follow)) {
+				next.push(follow);
+			}
+		}
+		todo = [...new Set(next)];
+	}
+	const sizeOf = (ti, depth = 0) => {
+		if (depth > 20) fail("type chain too long");
+		if (ti < 0x1000) {
+			const s = primitiveSize(ti);
+			if (s === undefined) fail(`unsupported primitive type ${hex(ti)}`);
+			return s;
+		}
+		const i = info.get(ti);
+		return i.size !== undefined ? i.size : sizeOf(i.follow, depth + 1);
+	};
+	return new Map([...new Set(indices)].map((ti) => [ti, sizeOf(ti)]));
+}
+
+const typeSize = await resolveSizes(records.map((r) => r.type));
+
+// --- named variables -----------------------------------------------------------------------------
+
+const normalise = (n) =>
+	n.replaceAll("`anonymous namespace'", "(anonymous namespace)");
+const byOffset = new Map();
+for (const r of records) {
+	if (r.sect !== tls.section.index) {
+		fail(`thread-local ${r.name} is in section ${r.sect}, not the template's`);
+	}
+	if (!byOffset.has(r.offset)) byOffset.set(r.offset, []);
+	byOffset.get(r.offset).push(r);
+}
+
+const vars = [];
+for (const [offset, recs] of [...byOffset].sort((a, b) => a[0] - b[0])) {
+	const c = contribAt(offset);
+	if (!c)
+		fail(`thread-local ${recs[0].name} (${hex(offset)}) is in no contribution`);
+	const owner = c.mod;
+	const sizes = new Set(recs.map((r) => typeSize.get(r.type)));
+	if (sizes.size !== 1) {
+		fail(`records at ${hex(offset)} disagree on the size: ${[...sizes]}`);
+	}
+	const size = [...sizes][0];
+	if (!(size > 0)) fail(`thread-local ${recs[0].name} has size ${size}`);
+	if (offset + size > c.offset + c.size) {
+		fail(`thread-local ${recs[0].name} extends past its contribution`);
+	}
+	const qualified = new Set(
+		recs.filter((r) => r.name.includes("::")).map((r) => normalise(r.name)),
+	);
+	const bare = new Set(
+		recs.filter((r) => !r.name.includes("::")).map((r) => r.name),
+	);
+	let name;
+	let procs = [];
+	if (qualified.size > 1) {
+		fail(`aliases at ${hex(offset)}: ${[...qualified].join(", ")}`);
+	} else if (qualified.size === 1) {
+		name = [...qualified][0];
+		const last = name.split("::").pop();
+		for (const b of bare) {
+			if (b !== last) fail(`aliases at ${hex(offset)}: ${name}, ${b}`);
+		}
+	} else {
+		if (bare.size !== 1) {
+			fail(`aliases at ${hex(offset)}: ${[...bare].join(", ")}`);
+		}
+		const b = [...bare][0];
+		// CodeView leaves function-local statics and some globals unqualified, and an inlined
+		// function's statics appear inside its callers, so the enclosing function does not
+		// identify one reliably: qualify by the owning module. The enclosing functions in that
+		// module are kept for review.
+		procs = [
+			...new Set(
+				recs
+					.filter((r) => r.mod === owner && r.proc)
+					.map((r) => normalise(r.proc)),
+			),
+		].sort();
+		name = `${owner.key}::${b}`;
+	}
+	vars.push({
+		offset,
+		size,
+		name,
+		module: owner.key,
+		origin: "symbol",
+		...(procs.length > 0 ? { procs } : {}),
+	});
+}
+for (let i = 1; i < vars.length; i++) {
+	if (vars[i].offset < vars[i - 1].offset + vars[i - 1].size) {
+		fail(`thread-locals overlap: ${vars[i - 1].name}, ${vars[i].name}`);
+	}
+}
+
+// --- unnamed bytes -------------------------------------------------------------------------------
+
+// The largest power of two up to 16 that divides offset: the most alignment a variable starting
+// there can have asked for.
+const alignmentAt = (offset) => {
+	let a = 1;
+	while (a < 16 && offset % (a * 2) === 0) a *= 2;
+	return a;
+};
+
+const unnamed = [];
+for (const c of contribs) {
+	const end = c.offset + c.size;
+	const inside = vars.filter((v) => v.offset >= c.offset && v.offset < end);
+	let pos = c.offset;
+	const gaps = [];
+	for (const v of inside) {
+		if (v.offset > pos) gaps.push({ start: pos, end: v.offset, next: v });
+		pos = Math.max(pos, v.offset + v.size);
+	}
+	if (pos < end) gaps.push({ start: pos, end, next: null });
+	for (const g of gaps) {
+		const size = g.end - g.start;
+		const prev = vars.findLast((v) => v.offset + v.size <= g.start);
+		const othersBetween =
+			prev &&
+			contribs.some(
+				(o) =>
+					o.mod !== c.mod &&
+					o.offset >= prev.offset + prev.size &&
+					o.offset < g.start,
+			);
+		const entry = (name, origin) =>
+			unnamed.push({ offset: g.start, size, name, module: c.mod.key, origin });
+		if (c.mod.key === "libcmt!tlssup") {
+			entry("libcmt!tlssup::(unnamed)", "marker");
+		} else if (
+			size === 1 &&
+			g.next === null &&
+			prev &&
+			prev.module === c.mod.key &&
+			!othersBetween
+		) {
+			entry(`guard variable for ${prev.name}`, "guard");
+		} else if (
+			g.next !== null &&
+			g.start > c.offset &&
+			size < alignmentAt(g.end) &&
+			g.next.size >= alignmentAt(g.end)
+		) {
+			// alignment padding
+		} else if (
+			UNNAMED_MODULES.some(
+				(u) => u.lib.test(c.mod.lib) && u.obj.test(c.mod.obj),
+			)
+		) {
+			entry(`${c.mod.key}::(unnamed)`, "unnamed");
+		} else {
+			fail(
+				`unexplained bytes of the TLS template: ${hex(g.start)}, ${size} bytes, module ${c.mod.key} (${c.mod.name})`,
+			);
+		}
+	}
+}
+
+// --- output --------------------------------------------------------------------------------------
+
+const all = [...vars, ...unnamed].sort((a, b) => a.offset - b.offset);
+const result = {
+	version,
+	guid: cv.guid,
+	age: cv.age,
+	templateSize: tls.templateSize,
+	rawSize: tls.rawSize,
+	zeroFill: tls.zeroFill,
+	source,
+	...(standalone ? { standalone } : {}),
+	vars: all,
+};
+const json = `${JSON.stringify(result, null, "\t")}\n`;
+for (const v of all) {
+	console.log(
+		`  ${hex(v.offset).padStart(6)} ${String(v.size).padStart(4)} ${v.origin.padEnd(7)} ${v.name}`,
+	);
+}
+const outFile = path.join(outDir, `${version}.json`);
+if (check) {
+	const old = fs.existsSync(outFile) ? fs.readFileSync(outFile, "utf8") : "";
+	if (old !== json) {
+		const generated = path.join(os.tmpdir(), `${version}.generated.json`);
+		fs.writeFileSync(generated, json);
+		fail(`${outFile} differs from the generated layout (${generated})`);
+	}
+	console.log(`${outFile} matches`);
+} else {
+	fs.mkdirSync(outDir, { recursive: true });
+	fs.writeFileSync(outFile, json);
+	console.log(
+		`wrote ${outFile} (${vars.length} named, ${unnamed.length} unnamed)`,
+	);
+}

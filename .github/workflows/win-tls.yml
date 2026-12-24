@@ -1,0 +1,269 @@
+name: Windows thread-local table
+
+# fibers knows the thread-locals of each official Windows x64 node.exe from its PDB
+# (native/win-tls/<version>.json, compiled into native/win_tls_table.h).
+#
+# - push (when the generator or the data change): regenerates every committed build and compares
+#   (CI never overwrites the committed files), and generates the official releases still missing
+#   from the table, as an artifact.
+# - schedule (daily, on the default branch) and workflow_dispatch: the update. Generates the
+#   releases missing from the table, builds the addon with them and runs the suite with each new
+#   node.exe on Windows, then pushes the branch win-tls/update and opens or updates a pull request
+#   for review (a new thread-local, or a change to how one is classified, needs a person). When
+#   generation or the tests fail, it opens or updates an issue with the logs instead. dry_run
+#   (the default for a manual run) does neither.
+#
+# Only the last two jobs can write, and only after the read-only jobs succeeded or failed; the
+# update job pushes nothing but win-tls/update. Pull requests opened with GITHUB_TOKEN start no
+# workflows, so it starts ci.yml on that branch with workflow_dispatch.
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "scripts/win-tls-*.mjs"
+      - "scripts/pe.mjs"
+      - "native/win-tls/**"
+      - ".github/workflows/win-tls.yml"
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: "Versions to generate, space-separated (e.g. 26.16.0); empty: every release missing from the table"
+        default: ""
+      dry_run:
+        description: "Generate and test only: no branch, pull request or issue"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win-tls-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # llvm-pdbutil from Ubuntu 24.04's llvm-18 package. The generator parses its text output
+  # strictly and stops on anything it does not recognise.
+  LLVM_PACKAGE: llvm-18
+  LLVM_VERSION_PREFIX: "LLVM version 18.1."
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      new: ${{ steps.plan.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - id: plan
+        env:
+          VERSIONS: ${{ inputs.versions }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = push ]; then
+            check="$(node scripts/win-tls-releases.mjs admitted)"
+          else
+            check='[]'
+          fi
+          if [ -n "${VERSIONS:-}" ]; then
+            new="$(node -e 'const v = process.argv[1].trim().split(/\s+/); for (const x of v) if (!/^\d+\.\d+\.\d+$/.test(x)) throw new Error("bad version " + x); console.log(JSON.stringify(v))' "$VERSIONS")"
+          else
+            new="$(node scripts/win-tls-releases.mjs missing)"
+          fi
+          jobs="$(node -e '
+            const [check, gen] = [JSON.parse(process.argv[1]), JSON.parse(process.argv[2])];
+            const out = [];
+            for (let i = 0; i < check.length; i += 6) out.push("check " + check.slice(i, i + 6).join(" "));
+            for (let i = 0; i < gen.length; i += 6) out.push("generate " + gen.slice(i, i + 6).join(" "));
+            console.log(JSON.stringify(out));
+          ' "$check" "$new")"
+          echo "to check: $check"
+          echo "to generate: $new"
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+
+  extract:
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: llvm-pdbutil
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends "$LLVM_PACKAGE" unzip
+          pdbutil="/usr/lib/${LLVM_PACKAGE}/bin/llvm-pdbutil"
+          version="$("$pdbutil" --version)"
+          echo "$version"
+          grep -qF "$LLVM_VERSION_PREFIX" <<< "$version"
+          echo "PDBUTIL=$pdbutil" >> "$GITHUB_ENV"
+      - name: ${{ matrix.job }}
+        env:
+          JOB: ${{ matrix.job }}
+        run: |
+          set -uo pipefail
+          read -r mode versions <<< "$JOB"
+          mkdir -p out
+          failed=0
+          for v in $versions; do
+            echo "::group::v$v ($mode)"
+            if [ "$mode" = check ]; then
+              node scripts/win-tls-from-pdb.mjs --version "v$v" --pdbutil "$PDBUTIL" --check 2>&1 | tee "out/v$v.log"
+            else
+              node scripts/win-tls-from-pdb.mjs --version "v$v" --pdbutil "$PDBUTIL" --out out 2>&1 | tee "out/v$v.log"
+            fi
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::v$v: $(tail -n 1 "out/v$v.log")"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - id: name
+        if: always()
+        env:
+          JOB: ${{ matrix.job }}
+        run: echo "name=win-tls-$(echo "$JOB" | tr ' .' '-_')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: out/
+          if-no-files-found: ignore
+
+  test:
+    # The addon built with the new layouts, against each new node.exe.
+    needs: [plan, extract]
+    if: github.event_name != 'push' && needs.plan.outputs.new != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.plan.outputs.new) }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: win-tls-generate-*
+          path: generated/
+          merge-multiple: true
+      - name: Add the new layouts to the table
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp generated/v*.json native/win-tls/
+          node scripts/win-tls-table.mjs
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run build
+      - run: pnpm test
+
+  update:
+    needs: [plan, extract, test]
+    if: >-
+      github.event_name != 'push' && github.ref == 'refs/heads/main' && !inputs.dry_run &&
+      needs.plan.outputs.new != '[]' && needs.extract.result == 'success' &&
+      needs.test.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: win-tls-generate-*
+          path: generated/
+          merge-multiple: true
+      - name: Push win-tls/update and open or update its pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW: ${{ needs.plan.outputs.new }}
+        run: |
+          set -euo pipefail
+          cp generated/v*.json native/win-tls/
+          node scripts/win-tls-table.mjs
+          versions="$(node -p 'JSON.parse(process.env.NEW).join(", ")')"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c win-tls/update
+          git add native/win-tls native/win_tls_table.h
+          git commit -m "Windows thread-local table: add ${versions}"
+          git push --force origin HEAD:refs/heads/win-tls/update
+          body="Generated by the win-tls workflow (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) from the official node.exe and node_pdb.zip of ${versions}, verified against SHASUMS256.txt. The suite passed with each new node.exe on Windows. Review any new or renamed thread-local before merging."
+          if [ -z "$(gh pr list --head win-tls/update --state open --json number --jq '.[].number')" ]; then
+            gh pr create --head win-tls/update --base main --title "Windows thread-local table: add ${versions}" --body "$body"
+          else
+            gh pr edit win-tls/update --title "Windows thread-local table: add ${versions}" --body "$body"
+          fi
+          gh workflow run ci.yml --ref win-tls/update
+
+  report:
+    needs: [plan, extract, test]
+    if: >-
+      always() && github.event_name != 'push' && github.ref == 'refs/heads/main' &&
+      !inputs.dry_run && needs.plan.outputs.new != '[]' &&
+      (needs.extract.result == 'failure' || needs.test.result == 'failure')
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: win-tls-*
+          path: logs/
+          merge-multiple: true
+      - name: Open or update an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEW: ${{ needs.plan.outputs.new }}
+        run: |
+          set -euo pipefail
+          title="Windows thread-local table: new Node releases need review"
+          {
+            echo "The win-tls workflow could not add $(echo "$NEW" | tr -d '[]"') to the Windows thread-local table: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo "A thread-local fibers does not know must be classified in native/tls.cc (kRules) after reading its source. Last lines of each extraction log:"
+            for f in logs/*.log; do
+              [ -e "$f" ] || continue
+              echo
+              echo "$(basename "$f"):"
+              echo '```'
+              tail -n 5 "$f"
+              echo '```'
+            done
+          } > body.md
+          number="$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body-file body.md
+          else
+            gh issue create --title "$title" --body-file body.md
+          fi

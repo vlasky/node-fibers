@@ -1,71 +1,89 @@
-// SPIKE: generates native/win_tls_table.h from per-build TLS listings of the
-// official Windows node.exe (native/win-tls/<version>-tls.tsv, extracted from
-// node_pdb.zip with llvm-pdbutil; columns: "section:offset", G/L, type, name).
+#!/usr/bin/env node
+// Generates native/win_tls_table.h from native/win-tls/<version>.json (written by
+// scripts/win-tls-from-pdb.mjs): the thread-local layout of every official Windows x64 node.exe
+// build fibers knows, keyed by the build's CodeView GUID and age, and the builds it refuses by
+// name (an official build without a published PDB).
 //
-// Names are normalised to the demangled ELF/Mach-O spelling that kRules in
-// native/tls.cc uses; Windows-only names keep their CodeView spelling and get
-// Windows rules in tls.cc.
-//
-// Usage: node scripts/win-tls-table.mjs [--add <version> <guid> <age> <templateSize> <tsv>]...
-//   With no arguments, regenerates the table for the builds listed in BUILDS.
-import { readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+//   node scripts/win-tls-table.mjs           write native/win_tls_table.h
+//   node scripts/win-tls-table.mjs --check   fail if it is not up to date (CI)
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+import fs from "node:fs";
+import path from "node:path";
 
-// node.exe CodeView (RSDS) GUID + age, matching node_pdb.zip, and the size of
-// the TLS template (EndAddressOfRawData - StartAddressOfRawData + SizeOfZeroFill),
-// one entry per build; the variables are in native/win-tls/<version>-tls.tsv.
-const BUILDS = JSON.parse(
-	readFileSync(join(root, "native/win-tls/builds.json"), "utf8"),
-).map((b) => ({ ...b, tsv: `native/win-tls/${b.version}-tls.tsv` }));
+const root = path.join(import.meta.dirname, "..");
+const dir = path.join(root, "native", "win-tls");
+const out = path.join(root, "native", "win_tls_table.h");
 
-const args = process.argv.slice(2);
+function fail(message) {
+	console.error(`win-tls-table: ${message}`);
+	process.exit(1);
+}
+
+const semver = (v) => v.slice(1).split(".").map(Number);
+const byVersion = (a, b) => {
+	const x = semver(a);
+	const y = semver(b);
+	return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+};
+
+const files = fs
+	.readdirSync(dir)
+	.filter((f) => /^v\d+\.\d+\.\d+\.json$/.test(f))
+	.sort((a, b) => byVersion(a.slice(0, -5), b.slice(0, -5)));
+if (files.length === 0) fail("no native/win-tls/v*.json");
+
+const GUID = /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/;
 const builds = [];
-for (let i = 0; i < args.length; i++) {
-	if (args[i] === "--add") {
-		builds.push({
-			version: args[i + 1],
-			guid: args[i + 2].replace(/[{}]/g, "").toUpperCase(),
-			age: Number(args[i + 3]),
-			templateSize: Number(args[i + 4]),
-			tsv: args[i + 5],
+const refused = [];
+const seen = new Map();
+for (const f of files) {
+	const b = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+	if (`${b.version}.json` !== f) fail(`${f}: version ${b.version}`);
+	if (!GUID.test(b.guid) || !(b.age >= 1)) fail(`${f}: bad GUID or age`);
+	if (b.rawSize + b.zeroFill !== b.templateSize)
+		fail(`${f}: bad template size`);
+	const key = `${b.guid}/${b.age}`;
+	if (seen.has(key)) fail(`${f}: same build as ${seen.get(key)}`);
+	seen.set(key, b.version);
+	let end = 0;
+	for (const v of b.vars) {
+		if (!(v.size > 0) || v.offset < end || typeof v.name !== "string") {
+			fail(`${f}: bad or overlapping entry ${JSON.stringify(v)}`);
+		}
+		if (/["\\\n]/.test(v.name)) fail(`${f}: unexpected character in ${v.name}`);
+		end = v.offset + v.size;
+	}
+	builds.push(b);
+	if (b.standalone && !b.standalone.sameBuild) {
+		if (!GUID.test(b.standalone.guid)) fail(`${f}: bad standalone GUID`);
+		refused.push({
+			version: b.version,
+			guid: b.standalone.guid,
+			age: b.standalone.age,
 		});
-		i += 5;
 	}
 }
-if (builds.length === 0) builds.push(...BUILDS);
 
-function normalise(name) {
-	let n = name.replaceAll("`anonymous namespace'", "(anonymous namespace)");
-	// MSVC spells template argument lists without spaces after commas, as ELF does.
-	// Function-local statics are unqualified in CodeView.
-	if (n === "id") n = "v8::base::OS::GetCurrentThreadId()::id";
-	if (n === "builtin_loader") n = "node::InitializePrimordials(builtin_loader)";
-	return n;
-}
+// Identical layouts (most patch releases) share one array.
+const layouts = new Map();
+const layoutOf = (b) => {
+	const body = b.vars
+		.map((v) => `    {"${v.name}", 0x${v.offset.toString(16)}, ${v.size}},\n`)
+		.join("");
+	if (!layouts.has(body)) layouts.set(body, `kLayout${layouts.size}`);
+	return layouts.get(body);
+};
+const rows = builds.map(
+	(b) =>
+		`    {"${b.version}", "${b.guid}", ${b.age}, ${b.rawSize}, ${b.zeroFill}, ${layoutOf(b)}, ${b.vars.length}},\n`,
+);
 
-function typeSize(type) {
-	if (type.endsWith("*")) return 8;
-	if (type === "bool" || type === "std::atomic<bool>") return 1;
-	if (type === "int" || type === "unsigned int") return 4;
-	if (type === "unsigned short") return 2;
-	if (type === "unsigned __int64" || type === "__int64") return 8;
-	if (type.startsWith("v8::base::EnumSet<")) return 4; // PerThreadAsserts
-	if (type.startsWith("v8::base::ContextualVariable<")) return 8; // top_ pointer
-	if (type.startsWith("v8::internal::wasm::WasmCodeRefS")) return 8; // pointer (truncated name)
-	if (type.startsWith("v8::internal::Isolate::PerIsolat")) return 8; // pointer
-	if (type.startsWith("v8::internal::maglev::MaglevGrap")) return 8; // pointer
-	return 0;
-}
-
-function cstr(s) {
-	return JSON.stringify(s);
-}
-
-let out = `// GENERATED by scripts/win-tls-table.mjs (SPIKE). Do not edit.
-// Thread-locals of official Windows x64 node.exe builds, from their PDBs.
+let text = `// GENERATED by scripts/win-tls-table.mjs from native/win-tls/*.json. Do not edit.
+//
+// The thread-locals of the official Windows x64 node.exe builds, from their PDBs
+// (scripts/win-tls-from-pdb.mjs). A build is identified by its CodeView GUID and age and checked
+// against the size of its TLS template; native/tls.cc classifies every name with kRules.
+// Covered: ${builds.map((b) => b.version).join(", ")}.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -75,46 +93,50 @@ namespace win {
 
 struct TlsEntry {
   const char* name;
-  uint32_t offset;  // within node.exe's .tls (= its TLS block on every thread)
+  uint32_t offset;  // within node.exe's TLS block (the same on every thread)
   uint32_t size;
 };
 
 struct Build {
   const char* version;
-  const char* guid;  // RSDS GUID of node.exe, "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+  const char* guid;  // CodeView (RSDS) GUID of node.exe, as Windows formats it
   uint32_t age;
-  uint32_t template_size;
-  const TlsEntry* vars;
+  uint32_t raw_size;   // TLS directory: EndAddressOfRawData - StartAddressOfRawData
+  uint32_t zero_fill;  // TLS directory: SizeOfZeroFill
+  const TlsEntry* vars;  // by offset, not overlapping
   size_t count;
 };
 
+// Official builds without a published PDB: refused with a specific message.
+struct Refused {
+  const char* version;
+  const char* guid;
+  uint32_t age;
+};
+
 `;
-const ids = [];
-for (const b of builds) {
-	const rows = readFileSync(join(root, b.tsv), "utf8")
-		.split(/\r?\n/)
-		.filter(Boolean)
-		.map((l) => {
-			const [addr, , type, name] = l.split("\t");
-			const off = Number.parseInt(addr.split(":")[1], 16);
-			return { off, type, name };
-		})
-		.sort((a, b2) => a.off - b2.off);
-	const id = `k${b.version.replace(/\W/g, "_")}`;
-	ids.push(id);
-	out += `const TlsEntry ${id}_vars[] = {\n`;
-	for (let i = 0; i < rows.length; i++) {
-		const r = rows[i];
-		const next = i + 1 < rows.length ? rows[i + 1].off : b.templateSize;
-		let size = typeSize(r.type) || next - r.off;
-		if (size > next - r.off) size = next - r.off;
-		out += `    {${cstr(normalise(r.name))}, 0x${r.off.toString(16)}, ${size}},\n`;
-	}
-	out += `};\n`;
-	out += `const Build ${id} = {${cstr(b.version)}, ${cstr(b.guid)}, ${b.age}, 0x${b.templateSize.toString(16)}, ${id}_vars, sizeof ${id}_vars / sizeof ${id}_vars[0]};\n\n`;
+for (const [body, id] of layouts) {
+	text += `const TlsEntry ${id}[] = {\n${body}};\n\n`;
 }
-out += `const Build* const kBuilds[] = {${ids.map((i) => `&${i}`).join(", ")}};\n\n}  // namespace win\n}  // namespace fibers\n`;
-writeFileSync(join(root, "native/win_tls_table.h"), out);
-console.log(
-	`wrote native/win_tls_table.h (${builds.map((b) => b.version).join(", ")})`,
-);
+text += `const Build kBuilds[] = {\n${rows.join("")}};\n\n`;
+text += `const Refused kRefused[] = {\n${refused
+	.map((r) => `    {"${r.version}", "${r.guid}", ${r.age}},\n`)
+	.join(
+		"",
+	)}${refused.length === 0 ? "    {nullptr, nullptr, 0},\n" : ""}};\n\n`;
+text += "}  // namespace win\n}  // namespace fibers\n";
+
+if (process.argv.includes("--check")) {
+	const old = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : "";
+	if (old !== text) {
+		fail(
+			"native/win_tls_table.h is not up to date with native/win-tls/*.json: run node scripts/win-tls-table.mjs",
+		);
+	}
+	console.log(`native/win_tls_table.h is up to date (${builds.length} builds)`);
+} else {
+	fs.writeFileSync(out, text);
+	console.log(
+		`wrote native/win_tls_table.h: ${builds.length} builds, ${layouts.size} layouts, ${refused.length} refused`,
+	);
+}
