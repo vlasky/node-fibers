@@ -140,9 +140,12 @@ export async function assertCleanedUp() {
 		throw new Error("track() needs --expose-gc (pnpm test passes it)");
 	}
 
-	for (let attempt = 0; attempt < 10; attempt++) {
+	// Up to 20 major GCs, with timers and the event loop turning in between (a vm context, for
+	// one, is freed only after weak callbacks have run): passes as soon as everything is gone.
+	for (let attempt = 0; attempt < 20; attempt++) {
 		await globalThis.gc({ type: "major", execution: "async" });
 		await new Promise(setImmediate);
+		await new Promise((resolve) => setTimeout(resolve, attempt < 10 ? 0 : 10));
 		if (tracked.every(({ ref }) => ref.deref() === undefined)) {
 			tracked = [];
 			return;

@@ -110,9 +110,10 @@ export function codeView(img) {
 	for (let p = base; p < base + d.size; p += 28) {
 		if (img.buf.readUInt32LE(p + 12) !== 2) continue; // IMAGE_DEBUG_TYPE_CODEVIEW
 		const sizeOfData = img.buf.readUInt32LE(p + 16);
-		const rva = img.buf.readUInt32LE(p + 20); // AddressOfRawData
-		const raw = img.buf.readUInt32LE(p + 24); // PointerToRawData
-		if (sizeOfData < 24 || rva === 0 || raw + sizeOfData > img.buf.length) {
+		// Read from the file (PointerToRawData); AddressOfRawData may be 0 (not mapped), which
+		// only the native loader, reading the mapped image, cannot use.
+		const raw = img.buf.readUInt32LE(p + 24);
+		if (sizeOfData < 24 || raw === 0 || raw + sizeOfData > img.buf.length) {
 			throw new Error("PE: bad CodeView record");
 		}
 		if (img.buf.toString("latin1", raw, raw + 4) !== "RSDS") continue;

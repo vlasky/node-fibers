@@ -13,7 +13,9 @@ test("fetch() and wasm compilation with suspended fibers and GCs", async () => {
 	const result = await runChild("fixture-native-wasm-gc.mjs", {
 		caseName: "fetch",
 		args: ["3"],
-		flags: ["--expose-gc"],
+		// The tier-up that triggers wasm code GC happens synchronously, while fibers are
+		// suspended, instead of on a background thread.
+		flags: ["--expose-gc", "--wasm-sync-tier-up"],
 		env: { FIBERS_WASM_CODE_GC: undefined },
 	});
 	assertCleanExit(result);
@@ -24,7 +26,9 @@ test("with FIBERS_WASM_CODE_GC=1 the documented abort happens", async () => {
 	const result = await runChild("fixture-native-wasm-gc.mjs", {
 		caseName: "fetch",
 		args: ["3"],
-		flags: ["--expose-gc"],
+		// The tier-up that triggers wasm code GC happens synchronously, while fibers are
+		// suspended, instead of on a background thread.
+		flags: ["--expose-gc", "--wasm-sync-tier-up"],
 		env: { FIBERS_WASM_CODE_GC: "1" },
 	});
 	// The README: "fetch() while fibers are suspended then aborts the process". Which signal is

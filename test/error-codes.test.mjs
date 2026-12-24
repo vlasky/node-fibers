@@ -209,6 +209,13 @@ describe("ERR_FIBER_STACK_ALLOC", () => {
 				code: "ERR_FIBER_STACK_ALLOC",
 				name: "RangeError",
 			});
+			assert.equal(
+				failure.before,
+				false,
+				"not a fiber before the first Fiber.run",
+			);
+			assert.equal(failure.afterFailure, false, "the conversion was undone");
+			assert.equal(failure.afterSuccess, true);
 			assert.equal(failure.value, 2);
 			assert.equal(failure.stats.fibersCreated, 1);
 		},

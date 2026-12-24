@@ -532,6 +532,11 @@ void Stats(const FunctionCallbackInfo<Value>& args) {
 	set("poolSize", static_cast<double>(Coroutine::pool_size));
 	set("stackSize", static_cast<double>(Coroutine::stack_size_bytes()));
 	set("switches", tl_switches);
+	// Tests only (Windows, FIBERS_TEST_FAIL set): whether this thread is a Windows fiber.
+	int is_fiber = Coroutine::test_thread_is_fiber();
+	if (is_fiber >= 0) {
+		out->Set(context, NewLatin1String(isolate, "threadIsFiber"), Boolean::New(isolate, is_fiber == 1)).Check();
+	}
 	args.GetReturnValue().Set(out);
 }
 

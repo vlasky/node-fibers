@@ -26,7 +26,9 @@ permissions:
 
 # A newer push to the same branch cancels the older run; release tags are never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # The event is part of the group: a workflow_dispatch can never cancel or queue behind a tag
+  # push's run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
@@ -111,6 +113,9 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
       - run: pnpm test
+        env:
+          # The install-from-source test (opt-in outside Windows).
+          FIBERS_TEST_SOURCE_BUILD: "1"
       - if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: pnpm run test:stress
 
@@ -406,7 +411,13 @@ jobs:
     # public until a maintainer approves it, with 2FA:
     #   npm stage list @vlasky/fibers
     #   npm stage approve <stage-id>
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # Every job it needs must succeed, except windows-cohorts, which is skipped when the table has
+    # no layout beyond the newest releases.
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.prebuilds.result == 'success' && needs.prebuilds-windows.result == 'success' &&
+      needs.windows-every-node.result == 'success' && needs.windows-install.result == 'success' &&
+      (needs.windows-cohorts.result == 'success' || needs.windows-cohorts.result == 'skipped')
     needs: [prebuilds, prebuilds-windows, windows-every-node, windows-cohorts, windows-install]
     runs-on: ubuntu-24.04
     permissions:

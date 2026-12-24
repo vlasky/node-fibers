@@ -144,6 +144,12 @@ class Coroutine {
 		static size_t central_stack_size();
 
 		/**
+		 * Windows, with FIBERS_TEST_FAIL set (tests only): 1 if this thread is a Windows fiber,
+		 * else 0. -1 otherwise.
+		 */
+		static int test_thread_is_fiber();
+
+		/**
 		 * Returns address of the lowest usable byte in this Coroutine's stack.
 		 */
 		void* bottom() const;

@@ -6,7 +6,7 @@
 // wasm modules while other fibers are suspended, with GCs in between.
 
 import http from "node:http";
-import { report, sleep } from "./report.mjs";
+import { report } from "./report.mjs";
 
 const { Fiber } = await import("../dist/index.js");
 
@@ -29,8 +29,11 @@ let fetched = 0;
 let compiled = 0;
 
 for (let round = 0; round < ROUNDS; round++) {
+	// Suspended until every fetch of the round has settled (not a fixed sleep, which could end
+	// first on a slow runner).
+	const gate = Promise.withResolvers();
 	const parked = Array.from({ length: 20 }, () =>
-		Fiber.run(() => Fiber.await(sleep(200))),
+		Fiber.run(() => Fiber.await(gate.promise)),
 	);
 	const results = await Promise.all(
 		Array.from({ length: 100 }, (_, i) =>
@@ -48,6 +51,7 @@ for (let round = 0; round < ROUNDS; round++) {
 		),
 	);
 	fetched += results.filter(Boolean).length;
+	gate.resolve();
 	await Promise.all(parked);
 }
 

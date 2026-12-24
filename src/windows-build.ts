@@ -9,10 +9,18 @@ interface Identity {
 	age: number;
 }
 
-/** The CodeView (RSDS) GUID, formatted as Windows does, and age of the running node.exe. */
-function nodeExeIdentity(): Identity | undefined {
+/**
+ * The CodeView (RSDS) GUID, formatted as Windows does, and age of the running node.exe;
+ * undefined if it has none; null if the file can't be read.
+ */
+function nodeExeIdentity(): Identity | undefined | null {
+	let buf: Buffer;
 	try {
-		const buf = readFileSync(process.execPath);
+		buf = readFileSync(process.execPath);
+	} catch {
+		return null;
+	}
+	try {
 		const u16 = (o: number) => buf.readUInt16LE(o);
 		const u32 = (o: number) => buf.readUInt32LE(o);
 		if (u16(0) !== 0x5a4d) return undefined;
@@ -59,9 +67,13 @@ function nodeExeIdentity(): Identity | undefined {
 	return undefined;
 }
 
-/** Why the running node.exe is not a build fibers knows, or undefined if it is one. */
+/**
+ * Why the running node.exe is not a build fibers knows, or undefined if it is one or if that
+ * can't be told (node.exe or the table unreadable).
+ */
 export function unknownWindowsBuild(tablePath: string): string | undefined {
 	const id = nodeExeIdentity();
+	if (id === null) return undefined;
 	if (id === undefined) {
 		return "this node.exe has no readable PDB identity (CodeView record), so fibers can't tell which build it is";
 	}

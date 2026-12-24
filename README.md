@@ -97,7 +97,9 @@ Windows. On other versions it compiles with node-gyp, which needs `g++`, `make` 
 Linux, Xcode's command line tools on macOS (`xcode-select --install`), and Python and Visual
 Studio's Build Tools with the "Desktop development with C++" workload on Windows. On Windows the
 install builds nothing for a `node.exe` that fibers does not know (see
-[Requirements](#requirements)): no binary could load there.
+[Requirements](#requirements)): no binary could load there. An explicit `npm rebuild` or
+`pnpm rebuild` then fails; under Yarn, which sets nothing that tells a rebuild from an install,
+it succeeds without building.
 
 The build runs from the package's install script. pnpm 10 and Yarn 4 skip dependencies' install
 scripts until you allow them, which matters only on Node versions without a prebuilt binary:

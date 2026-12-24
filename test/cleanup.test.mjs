@@ -26,10 +26,10 @@ describe("cleanup", () => {
 		);
 	});
 
-	test("after a refused await", async () => {
-		const captured = track({ big: new Array(1000).fill(1) }, "captured by fn");
-		const refused = track(sleep(5, "late"), "the refused promise");
-		const code = await Fiber.run(() => {
+	// Two tests: the refusal itself, and (with the promise tracked) that nothing keeps the
+	// refused promise or what the fiber captured.
+	const refusedAwait = async (refused, captured) =>
+		Fiber.run(() => {
 			try {
 				vm.runInNewContext("Fiber.await(refused)", { Fiber, refused });
 				return "not refused";
@@ -38,7 +38,22 @@ describe("cleanup", () => {
 				return `${error.code} ${captured.big.length}`;
 			}
 		});
+
+	test("a refused await in vm code throws ERR_FIBER_AWAIT_IN_VM, and the fiber goes on", async () => {
+		const code = await refusedAwait(sleep(5, "late"), {
+			big: new Array(1000).fill(1),
+		});
 		assert.equal(code, "ERR_FIBER_AWAIT_IN_VM 1000");
+		await sleep(10);
+	});
+
+	test("after a refused await", async () => {
+		const captured = track({ big: new Array(1000).fill(1) }, "captured by fn");
+		const refused = track(sleep(5, "late"), "the refused promise");
+		assert.equal(
+			await refusedAwait(refused, captured),
+			"ERR_FIBER_AWAIT_IN_VM 1000",
+		);
 		await sleep(10);
 	});
 

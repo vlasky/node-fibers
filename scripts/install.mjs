@@ -51,7 +51,9 @@ if (process.platform === "win32") {
 			`fibers: ${why}; nothing was built, and importing the package will throw ` +
 				"ERR_FIBER_UNSUPPORTED_NODE",
 		);
-		// An explicit rebuild must report that it built nothing.
+		// An explicit rebuild must report that it built nothing. npm rebuild and pnpm rebuild set
+		// npm_command=rebuild; Yarn 1 and 4 set npm_command=exec for install and rebuild alike, so
+		// under Yarn this exits 0.
 		process.exit(rebuild ? 1 : 0);
 	}
 }
@@ -142,6 +144,8 @@ process.exit(result.status ?? 1);
  */
 function unknownWindowsBuild() {
 	const id = nodeExeIdentity();
+	// Unreadable: build as on any other platform; loading checks again.
+	if (id === null) return undefined;
 	if (id === undefined) {
 		return "this node.exe has no readable PDB identity (CodeView record), so fibers can't tell which build it is";
 	}
@@ -170,10 +174,18 @@ function unknownWindowsBuild() {
 	return undefined;
 }
 
-/** The CodeView (RSDS) GUID, formatted as Windows does, and age of the running node.exe. */
+/**
+ * The CodeView (RSDS) GUID, formatted as Windows does, and age of the running node.exe;
+ * undefined if it has none; null if the file can't be read.
+ */
 function nodeExeIdentity() {
+	let buf;
 	try {
-		const buf = fs.readFileSync(process.execPath);
+		buf = fs.readFileSync(process.execPath);
+	} catch {
+		return null;
+	}
+	try {
 		const u16 = (o) => buf.readUInt16LE(o);
 		const u32 = (o) => buf.readUInt32LE(o);
 		if (u16(0) !== 0x5a4d) return undefined;

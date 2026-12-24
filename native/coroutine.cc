@@ -217,6 +217,10 @@ size_t Coroutine::central_stack_size() {
 	return tl_central_stack_size;
 }
 
+int Coroutine::test_thread_is_fiber() {
+	return getenv("FIBERS_TEST_FAIL") != NULL ? (IsThreadAFiber() ? 1 : 0) : -1;
+}
+
 Coroutine& Coroutine::current() {
 	assert(tl.current != NULL);  // create_fiber() made the root
 	return *tl.current;
@@ -238,6 +242,10 @@ void Coroutine::shutdown() {
 
 size_t Coroutine::central_stack_size() {
 	return 0;
+}
+
+int Coroutine::test_thread_is_fiber() {
+	return -1;
 }
 
 Coroutine& Coroutine::current() {

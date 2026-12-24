@@ -10,7 +10,7 @@ describe("environment variables", () => {
 	test("FIBERS_WASM_CODE_GC=1: fetch() while fibers are suspended aborts the process", async () => {
 		const result = await runChild(FIXTURE, {
 			caseName: "fetch-while-suspended",
-			flags: ["--expose-gc"],
+			flags: ["--expose-gc", "--wasm-sync-tier-up"],
 			env: { FIBERS_WASM_CODE_GC: "1" },
 		});
 		// The documented effect. V8's fatal error path picks the signal (SIGTRAP on Node 24.22
@@ -25,7 +25,7 @@ describe("environment variables", () => {
 	test("without it, the same fetch() calls work", async () => {
 		const result = await runChild(FIXTURE, {
 			caseName: "fetch-while-suspended",
-			flags: ["--expose-gc"],
+			flags: ["--expose-gc", "--wasm-sync-tier-up"],
 			env: { FIBERS_WASM_CODE_GC: undefined },
 		});
 		assertCleanExit(result, "fetch-while-suspended");

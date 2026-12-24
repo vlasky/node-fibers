@@ -89,9 +89,18 @@ switch (caseName) {
 	case "win-fail-first": {
 		// create:1: the thread's first fiber can't be created, so its conversion is undone; the
 		// next Fiber.run converts it again.
+		const before = Fiber.stats().threadIsFiber;
 		const failed = await Fiber.run(() => 1).catch((error) => error);
+		const afterFailure = Fiber.stats().threadIsFiber;
 		const value = await Fiber.run(() => Fiber.await(Promise.resolve(2)));
-		await report({ ...errorReport(failed), value, stats: Fiber.stats() });
+		await report({
+			...errorReport(failed),
+			before,
+			afterFailure,
+			afterSuccess: Fiber.stats().threadIsFiber,
+			value,
+			stats: Fiber.stats(),
+		});
 		break;
 	}
 
