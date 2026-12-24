@@ -27,6 +27,8 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#include <cstdio>
+#include <cstdlib>
 #else
 #include <sys/mman.h>
 #endif
@@ -236,6 +238,11 @@ bool Coroutine::allocate_stack() {
 	tl_probe_return = GetCurrentFiber();
 	SwitchToFiber(fiber_handle);
 	tl_probe_return = NULL;
+	if (getenv("FIBERS_SPIKE_STACKS") != NULL) {  // SPIKE diagnostics
+		fprintf(stderr, "fibers: fiber stack %p-%p; thread stack %p-%p\n", stack.sptr,
+			static_cast<char*>(stack.sptr) + stack.ssze, reinterpret_cast<void*>(__readgsqword(0x1478)),
+			reinterpret_cast<void*>(__readgsqword(0x08)));
+	}
 	return stack.sptr != NULL;
 }
 
