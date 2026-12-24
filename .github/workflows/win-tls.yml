@@ -49,7 +49,7 @@ env:
   # release's SHASUMS256.txt, at a reviewed commit. A release signed by a newer key fails until
   # this is updated.
   RELEASE_KEYS_COMMIT: aa9c60e03ede6da1e133786ee621a6083b3a5e71
-  RELEASE_KEYS_SHA256: 2d5a087531d38843270f5e42961fb930f67f577d9c99028c05afce1c4e2ffe21
+  RELEASE_KEYS_SHA256: 2d5a087531d38843270f5e42961fb930f67f577d9c99028c05afce1c4e2ffe21 # gitleaks:allow (a public checksum)
   # llvm-pdbutil from Ubuntu 24.04's llvm-18 package. The generator parses its text output
   # strictly and stops on anything it does not recognise.
   LLVM_PACKAGE: llvm-18
