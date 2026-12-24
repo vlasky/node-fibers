@@ -17,6 +17,9 @@ on:
     branches: ["**"]
     tags: ["v*"]
   pull_request:
+  # The Windows thread-local update (win-tls.yml) starts this on its branch: pull requests opened
+  # with GITHUB_TOKEN start no workflows. Release jobs run only for pushed v* tags, never here.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -85,14 +88,14 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
       - run: pnpm test
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: pnpm run test:stress
 
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ startsWith(github.ref, 'refs/tags/v') && fromJSON('["linux","macos"]') || fromJSON('["linux"]') }}
+        os: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && fromJSON('["linux","macos"]') || fromJSON('["linux"]') }}
         node: [24, 26]
     runs-on: >-
       ${{ matrix.os == 'linux' && fromJSON('["ubuntu-22.04"]')
@@ -109,11 +112,11 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build
       - run: pnpm test
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: pnpm run test:stress
 
   prebuilds:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [lint, test]
     strategy:
       matrix:
@@ -155,7 +158,7 @@ jobs:
   prebuilds-windows:
     # One binary per ABI, built on a pinned image with the newest Node of that major in the table;
     # windows-every-node then loads that same binary with every node.exe in the table.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [lint, test, test-windows, windows-versions]
     strategy:
       matrix:
@@ -201,7 +204,7 @@ jobs:
     # node.exe comes from each release's zip, checked against its SHASUMS256.txt when downloaded
     # and against the SHA-256 the table recorded (native/win-tls/v<version>.json) every time; the
     # node.exe files of a major are cached together, keyed by those table files.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [windows-versions, prebuilds-windows]
     strategy:
       fail-fast: false
@@ -286,7 +289,7 @@ jobs:
     # covers. As of 0.4.0: 24.4.1 (24.0.0-24.4.1), 24.12.0, 24.14.1, 24.17.0, 24.18.1, 24.19.0,
     # 24.21.0, 26.0.0, 26.2.0, 26.3.1, 26.8.2, 26.10.0, 26.11.1; each stands for the releases
     # between it and the previous one, which share its layout.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [windows-versions, prebuilds-windows]
     strategy:
       fail-fast: false
@@ -323,7 +326,7 @@ jobs:
     # The packed tarball, installed on a fresh runner: the install must use the prebuilt binary
     # (no build/ directory, so no compiler was needed), and the suite runs from the installed
     # package.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [windows-versions, prebuilds, prebuilds-windows]
     strategy:
       fail-fast: false
@@ -377,7 +380,7 @@ jobs:
     # public until a maintainer approves it, with 2FA:
     #   npm stage list @vlasky/fibers
     #   npm stage approve <stage-id>
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [prebuilds, prebuilds-windows, windows-every-node, windows-cohorts, windows-install]
     runs-on: ubuntu-24.04
     permissions:
