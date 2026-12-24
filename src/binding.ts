@@ -82,15 +82,17 @@ const built = joinPath(
 );
 
 if (!existsSync(prebuilt) && !existsSync(built)) {
-	// The install had no prebuilt binary for this Node and could not compile one. On macOS it
-	// still succeeds then (scripts/install.mjs), for apps whose production runs on Linux.
+	// No prebuilt binary for this Node, and none built: the install's build failed (on macOS the
+	// install still succeeds then, see scripts/install.mjs), the install script did not run
+	// (pnpm and Yarn skip unapproved build scripts, --ignore-scripts), or Node changed since.
 	throw codedError(
 		new Error(
 			`fibers has no native binary for ${process.platform}-${process.arch}, Node ` +
-				`${process.version} (ABI ${process.versions.modules}): there is no prebuilt one ` +
-				"for this Node version and building it from source failed during install. Install " +
-				"a C++ toolchain (macOS: xcode-select --install; Linux: g++, make, python3), then " +
-				"run npm rebuild @vlasky/fibers.",
+				`${process.version} (ABI ${process.versions.modules}): there is no prebuilt one for ` +
+				"this Node version, and none was built (the install script failed, was skipped, or " +
+				"ran under another Node version). Build it with npm rebuild @vlasky/fibers (pnpm: " +
+				"pnpm approve-builds, then pnpm rebuild; Yarn: dependenciesMeta built: true). It " +
+				"needs a C++ toolchain: on macOS xcode-select --install, on Linux g++, make, python3.",
 		),
 		"ERR_FIBER_NOT_BUILT",
 	);

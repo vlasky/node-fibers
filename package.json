@@ -29,6 +29,7 @@
 		"build:native": "node-gyp rebuild",
 		"build": "npm run typecheck && npm run build:js && npm run build:native",
 		"prebuilds": "node scripts/build-prebuilds.mjs",
+		"prepublishOnly": "node scripts/check-prebuilds.mjs --release",
 		"test": "node --expose-gc --test \"test/*.test.mjs\"",
 		"test:stress": "node scripts/test-stress.mjs"
 	},

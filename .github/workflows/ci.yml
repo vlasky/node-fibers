@@ -71,6 +71,17 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: node scripts/build-prebuilds.mjs --current
+      - name: The prebuilt binary loads and runs a fiber with this Node
+        run: |
+          rm -rf build
+          pnpm run build:js
+          node -e '
+            const { Fiber } = require("./dist/index.cjs");
+            Fiber.run(() => Fiber.await(Promise.resolve(42))).then((value) => {
+              if (value !== 42) throw new Error("got " + value);
+              console.log("prebuild ok:", process.version, process.versions.modules);
+            });
+          '
       - uses: actions/upload-artifact@v7
         with:
           name: prebuilds-${{ matrix.os }}-node${{ matrix.node }}
@@ -118,7 +129,6 @@ jobs:
       - name: Four prebuilt binaries, each loadable on the oldest supported system
         run: |
           find prebuilds -name fibers.node | sort
-          test "$(find prebuilds -name fibers.node | wc -l)" -eq 4
-          node scripts/check-prebuilds.mjs
+          node scripts/check-prebuilds.mjs --release
       - run: npm --version
       - run: npm stage publish --provenance --access public --loglevel verbose

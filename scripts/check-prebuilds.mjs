@@ -6,7 +6,9 @@
 //   the README's (read here, so this runs on any OS).
 // What a binary needs depends on the image or SDK it was built with, so a newer build machine
 // raises it without a change in this repository. CI runs this before it packs the tarball.
-//   node scripts/check-prebuilds.mjs
+//   node scripts/check-prebuilds.mjs            the binaries in prebuilds/
+//   node scripts/check-prebuilds.mjs --release  also: exactly the set a release ships
+//                                                (npm runs this before publish: prepublishOnly)
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -17,6 +19,11 @@ const newestAllowed = { GLIBC: "2.34", GLIBCXX: "3.4.29", CXXABI: "1.3.13" };
 
 // macOS 13.5: the oldest macOS that Node 24 and 26 support.
 const newestMacosAllowed = "13.5";
+
+// What a release ships: both targets, Node 24 (ABI 137) and Node 26 (ABI 147).
+const releaseSet = ["darwin-arm64", "linux-x64"].flatMap((target) =>
+	["137", "147"].map((abi) => path.join(target, `node-${abi}`, "fibers.node")),
+);
 
 const root = path.join(import.meta.dirname, "..");
 const prebuilds = path.join(root, "prebuilds");
@@ -47,6 +54,43 @@ if (binaries.length === 0) {
 }
 
 let failed = false;
+
+if (process.argv.includes("--release")) {
+	const present = binaries
+		.map((binary) => path.relative(prebuilds, binary))
+		.sort();
+	const missing = releaseSet.filter((name) => !present.includes(name));
+	const extra = present.filter((name) => !releaseSet.includes(name));
+
+	if (missing.length > 0 || extra.length > 0) {
+		console.error(
+			`check-prebuilds: a release needs exactly ${releaseSet.join(", ")} in prebuilds/` +
+				(missing.length > 0 ? `; missing: ${missing.join(", ")}` : "") +
+				(extra.length > 0 ? `; unexpected: ${extra.join(", ")}` : ""),
+		);
+		process.exit(1);
+	}
+}
+
+/** An error message if `binary` is not an x86-64 ELF shared object. */
+function elfProblem(binary) {
+	const header = fs.readFileSync(binary).subarray(0, 20);
+	const EM_X86_64 = 62;
+
+	if (header.length < 20 || header.readUInt32BE(0) !== 0x7f454c46) {
+		return "not an ELF file";
+	}
+
+	if (
+		header[4] !== 2 ||
+		header[5] !== 1 ||
+		header.readUInt16LE(18) !== EM_X86_64
+	) {
+		return "not a 64-bit little-endian x86-64 ELF file";
+	}
+
+	return undefined;
+}
 
 /** The minimum macOS version of an arm64 Mach-O file, or an error message. */
 function macosMinimum(binary) {
@@ -94,7 +138,7 @@ function macosMinimum(binary) {
 for (const binary of binaries) {
 	const name = path.relative(root, binary);
 
-	if (name.startsWith(`darwin-`) || name.includes(`${path.sep}darwin-`)) {
+	if (name.includes(`${path.sep}darwin-`)) {
 		const { version, error } = macosMinimum(binary);
 
 		if (error !== undefined) {
@@ -109,6 +153,14 @@ for (const binary of binaries) {
 			console.log(`check-prebuilds: ${name} ok (macOS ${version})`);
 		}
 
+		continue;
+	}
+
+	const problem = elfProblem(binary);
+
+	if (problem !== undefined) {
+		failed = true;
+		console.error(`check-prebuilds: ${name}: ${problem}`);
 		continue;
 	}
 

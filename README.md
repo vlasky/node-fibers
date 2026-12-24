@@ -29,9 +29,9 @@ longer works on current Node.js. It needs no patched Node: it runs on the offici
 
 This package is a fork of [`@mrwinston/fibers`](https://github.com/mister-winston/node-fibers)
 that adds arm64 macOS, so that Mac developers can run locally the same fibers code their servers
-run on Linux. Changes are offered upstream. The two packages cannot be loaded in the same process
-(the second throws `ERR_FIBER_ALREADY_LOADED`): an app and its dependencies must use one or the
-other.
+run on Linux. Changes are offered upstream. The two packages must not be loaded in the same process
+(on the same JS thread the second throws `ERR_FIBER_ALREADY_LOADED`): an app and its dependencies
+must use one or the other.
 
 ## Contents
 
@@ -75,6 +75,11 @@ On Node 24 and 26 the install uses the prebuilt binary and compiles nothing, on 
 macOS. On other versions it compiles with node-gyp, which needs `g++`, `make` and `python3` on
 Linux, and Xcode's command line tools on macOS (`xcode-select --install`).
 
+The build runs from the package's install script. pnpm 10 and Yarn 4 skip dependencies' install
+scripts until you allow them, which matters only on Node versions without a prebuilt binary:
+allow it with `pnpm approve-builds` (or `onlyBuiltDependencies` / `strictDepBuilds` settings), or
+in Yarn with `dependenciesMeta: { "@vlasky/fibers": { built: true } }`.
+
 On macOS a failed build does not fail the install: many apps run fibers only in production on
 Linux, and their developers' Macs need not have a compiler. The install prints a warning, and
 importing the package throws `ERR_FIBER_NOT_BUILT` until it is built (`npm rebuild
@@ -86,8 +91,8 @@ succeeds without building anything, and the package does not work there: importi
 `ERR_FIBER_UNSUPPORTED_PLATFORM`.
 
 The package is CommonJS with an ES module entry that re-exports it, so `import` and `require`
-load the same copy. Only one copy may be loaded per process; a second copy throws
-`ERR_FIBER_ALREADY_LOADED` when it loads. That includes `@mrwinston/fibers`, the package this one
+load the same copy. Only one copy may be loaded per process; a second copy loaded on the same JS
+thread throws `ERR_FIBER_ALREADY_LOADED`. That includes `@mrwinston/fibers`, the package this one
 is forked from (check with `npm ls @vlasky/fibers @mrwinston/fibers`).
 
 ## Usage

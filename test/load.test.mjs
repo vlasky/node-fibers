@@ -4,7 +4,7 @@
 import "./helpers.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import {
@@ -62,8 +62,12 @@ describe("loading the package", () => {
 		cpSync(join(rootDir, "scripts"), join(copy, "scripts"), {
 			recursive: true,
 		});
-		const failingGyp = join(copy, "node-gyp-fails.mjs");
-		writeFileSync(failingGyp, "process.exit(1);\n");
+		const failingGyp = join(copy, "node-gyp-fails.cjs");
+		const ran = join(copy, "node-gyp-ran");
+		writeFileSync(
+			failingGyp,
+			`require("node:fs").writeFileSync(${JSON.stringify(ran)}, "");\nprocess.exit(1);\n`,
+		);
 		const asMacArm64 =
 			'data:text/javascript,Object.defineProperty(process,"platform",{value:"darwin"});' +
 			'Object.defineProperty(process,"arch",{value:"arm64"})';
@@ -76,8 +80,22 @@ describe("loading the package", () => {
 			},
 		);
 		assert.equal(result.status, 0, `stderr:\n${result.stderr}`);
+		assert.ok(existsSync(ran), "the install script ran node-gyp");
 		observed.match(result.stderr, /building from source failed/);
 		observed.match(result.stderr, /ERR_FIBER_NOT_BUILT/);
+	});
+
+	test("on x64 macOS (Intel, or Rosetta) the install script builds nothing and succeeds", () => {
+		const asMacX64 =
+			'data:text/javascript,Object.defineProperty(process,"platform",{value:"darwin"});' +
+			'Object.defineProperty(process,"arch",{value:"x64"})';
+		const result = spawnSync(
+			process.execPath,
+			["--import", asMacX64, join(rootDir, "scripts", "install.mjs")],
+			{ encoding: "utf8" },
+		);
+		assert.equal(result.status, 0, `stderr:\n${result.stderr}`);
+		observed.match(result.stdout, /darwin-x64 is not supported/);
 	});
 
 	test("another platform throws ERR_FIBER_UNSUPPORTED_PLATFORM", async () => {

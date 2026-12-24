@@ -52,10 +52,16 @@ if (result.status !== 0 && process.platform === "darwin") {
 	// Many apps run fibers only in production on Linux, and their developers' Macs need not have
 	// Xcode's command line tools: let the install succeed. Importing the package here then throws
 	// ERR_FIBER_NOT_BUILT, which says how to build it.
+	const why = result.error
+		? `could not start node-gyp: ${result.error.message}`
+		: result.signal
+			? `node-gyp was killed by ${result.signal}`
+			: "see the output above";
 	console.warn(
-		"fibers: building from source failed. The install continues, but importing the package on " +
-			"this Mac throws ERR_FIBER_NOT_BUILT until it is built: install Xcode's command line " +
-			"tools (xcode-select --install), then run npm rebuild @vlasky/fibers.",
+		`fibers: building from source failed (${why}). The install continues, but importing the ` +
+			"package on this Mac throws ERR_FIBER_NOT_BUILT until it is built. If Xcode's command " +
+			"line tools are missing, install them (xcode-select --install), then run npm rebuild " +
+			"@vlasky/fibers.",
 	);
 	process.exit(0);
 }
