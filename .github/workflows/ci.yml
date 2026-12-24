@@ -236,7 +236,7 @@ jobs:
             curl -sSfLo "$RUNNER_TEMP/$zip" "https://nodejs.org/dist/v$V/$zip"
             curl -sSfLo "$RUNNER_TEMP/SHASUMS256.txt" "https://nodejs.org/dist/v$V/SHASUMS256.txt"
             (cd "$RUNNER_TEMP" && grep " $zip\$" SHASUMS256.txt | sha256sum -c -)
-            unzip -q "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP/unzip"
+            7z x -y -bd -o"$RUNNER_TEMP/unzip" "$RUNNER_TEMP/$zip" > /dev/null
             mv "$RUNNER_TEMP/unzip/node-v$V-win-x64" "$DIR"
           fi
           echo "$SHA  $DIR/node.exe" | sha256sum -c -
