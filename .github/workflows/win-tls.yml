@@ -40,9 +40,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch cancels the older run; scheduled and manual runs are not
+# cancelled (the update job may be pushing).
 concurrency:
-  group: win-tls-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
   # The Node.js release keys (github.com/nodejs/release-keys, gpg/pubring.kbx) that sign each

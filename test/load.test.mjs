@@ -16,6 +16,7 @@ import { describe, test } from "node:test";
 import {
 	assertCleanExit,
 	expectReported,
+	nodeMajor,
 	observed,
 	rootDir,
 	runChild,
@@ -129,10 +130,14 @@ describe("loading the package", () => {
 	});
 
 	test("the install script builds from source without npm_config_node_gyp, in a path with spaces and non-ASCII characters", {
-		// A full build: not repeated for every stress setting.
+		// A full build: not repeated for every stress setting. Node 24 before 24.15.0: node-gyp 13
+		// (this repository's) needs 24.15.0 or later, and on Windows node could not find the copied
+		// script in this directory on 24.4.1 and 24.14.1 (not investigated).
 		skip: process.env.FIBERS_TEST_STRESS_FLAGS
 			? "a build per stress setting"
-			: false,
+			: nodeMajor === 24 && Number(process.versions.node.split(".")[1]) < 15
+				? "Node 24 before 24.15.0"
+				: false,
 		timeout: 600_000,
 	}, () => {
 		const dir = join(tmpDir(), "a dir with spaces, ünïcödé");
