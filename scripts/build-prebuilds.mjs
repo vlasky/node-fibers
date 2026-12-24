@@ -6,6 +6,7 @@
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -37,9 +38,24 @@ if (versions.includes("--current") || (versions.length === 0 && !hasFnm)) {
 		`== Node ${process.version} (ABI ${abi}, ${process.platform}-${process.arch})`,
 	);
 
-	run("npm exec node-gyp -- rebuild --loglevel=warn", {
-		stdio: ["ignore", "ignore", "inherit"],
-	});
+	if (process.platform === "win32") {
+		// The devDependency's node-gyp.js, run by this node: pnpm's .cmd shim for it, started
+		// through npm exec, points at a path without node_modules on Windows.
+		const gyp = createRequire(import.meta.url).resolve(
+			"node-gyp/bin/node-gyp.js",
+		);
+		const r = spawnSync(process.execPath, [gyp, "rebuild", "--loglevel=warn"], {
+			cwd: root,
+			stdio: ["ignore", "ignore", "inherit"],
+		});
+		if (r.status !== 0) {
+			process.exit(r.status ?? 1);
+		}
+	} else {
+		run("npm exec node-gyp -- rebuild --loglevel=warn", {
+			stdio: ["ignore", "ignore", "inherit"],
+		});
+	}
 
 	const dir = path.join(
 		root,
