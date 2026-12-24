@@ -22,6 +22,8 @@ class Coroutine {
 		void* fiber_handle = nullptr;
 		bool converted = false;  // the thread's own fiber: we called ConvertThreadToFiber
 		struct { void* sptr; size_t ssze; } stack;  // reserved range of the fiber stack
+		char* parked_sp = nullptr;      // a stack address in finish(), while parked there
+		void* resume_limit = nullptr;   // TEB StackLimit to set when resumed after release
 		static void __stdcall fiber_proc(void* that);
 #else
 		coro_context context;

@@ -19,6 +19,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
+      # README/test comparisons expect LF line endings.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
         with:

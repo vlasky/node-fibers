@@ -226,8 +226,12 @@ describe("Fiber.run", () => {
 		const stdout = await Fiber.run(() =>
 			Fiber.await(
 				new Promise((resolve, reject) =>
-					execFile("/bin/echo", ["pass"], (error, out) =>
-						error ? reject(error) : resolve(out),
+					execFile(
+						process.platform === "win32" ? process.execPath : "/bin/echo",
+						process.platform === "win32"
+							? ["-e", "process.stdout.write('pass\\n')"]
+							: ["pass"],
+						(error, out) => (error ? reject(error) : resolve(out)),
 					),
 				),
 			),
