@@ -6,7 +6,7 @@ name: macOS (best effort)
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!feature/windows"]
   pull_request:
 
 permissions:
