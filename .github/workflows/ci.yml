@@ -3,11 +3,12 @@ name: CI
 # Every push and pull request: lint, then the suite on Node 24 and 26, on x64 Linux and arm64 macOS.
 # v* tags also: the stress pass, the prebuilt binaries, and the npm release.
 #
-# macOS runners: GitHub's hosted macOS arm64 runners are often unavailable, so
-# - on branches and pull requests the macOS jobs run on GitHub's runners but do not fail the run
-#   (continue-on-error); Linux decides;
-# - on v* tags they run on the maintainer's self-hosted Mac (labels self-hosted + fibers-release),
-#   which only tags pushed by maintainers can reach: pull requests never run on it.
+# macOS runners: GitHub's hosted macOS arm64 runners are often unavailable (a job that gets none
+# is cancelled, which fails the run even with continue-on-error), so
+# - on branches and pull requests this workflow tests Linux only; macos.yml tests macOS on
+#   GitHub's runners as a separate, best-effort check;
+# - on v* tags the macOS jobs here run on the maintainer's self-hosted Mac (labels self-hosted +
+#   fibers-release), which only tags pushed by maintainers can reach: pull requests never do.
 
 on:
   push:
@@ -38,13 +39,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [linux, macos]
+        os: ${{ startsWith(github.ref, 'refs/tags/v') && fromJSON('["linux","macos"]') || fromJSON('["linux"]') }}
         node: [24, 26]
     runs-on: >-
       ${{ matrix.os == 'linux' && fromJSON('["ubuntu-22.04"]')
-      || startsWith(github.ref, 'refs/tags/v') && fromJSON('["self-hosted","fibers-release"]')
-      || fromJSON('["macos-15"]') }}
-    continue-on-error: ${{ matrix.os == 'macos' && !startsWith(github.ref, 'refs/tags/v') }}
+      || fromJSON('["self-hosted","fibers-release"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
