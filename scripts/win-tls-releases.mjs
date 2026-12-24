@@ -28,8 +28,7 @@ const byVersion = (a, b) => {
 };
 
 const admitted = () =>
-	fs
-		.readdirSync(dir)
+	(fs.existsSync(dir) ? fs.readdirSync(dir) : [])
 		.filter((f) => /^v\d+\.\d+\.\d+\.json$/.test(f))
 		.map((f) => f.slice(1, -5))
 		.sort(byVersion);
