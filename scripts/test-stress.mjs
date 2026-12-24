@@ -17,7 +17,18 @@ for (const flag of settings) {
 	console.log(`\n=== test:stress ${flag}\n`);
 	const result = spawnSync(
 		process.execPath,
-		["--expose-gc", flag, "--test", "--test-timeout=600000", "test/*.test.mjs"],
+		[
+			"--expose-gc",
+			flag,
+			"--test",
+			"--test-timeout=600000",
+			// FIBERS_TEST_SKIP_PATTERN: tests to skip (CI, for a known flaky test on old Node 24
+			// releases).
+			...(process.env.FIBERS_TEST_SKIP_PATTERN
+				? ["--test-skip-pattern", process.env.FIBERS_TEST_SKIP_PATTERN]
+				: []),
+			"test/*.test.mjs",
+		],
 		{
 			stdio: "inherit",
 			env: { ...process.env, FIBERS_TEST_STRESS_FLAGS: flag },
