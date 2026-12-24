@@ -11,13 +11,8 @@
 
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
-import {
-	existsSync,
-	mkdtempSync,
-	readdirSync,
-	rmSync,
-	statSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, statSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, afterEach, beforeEach } from "node:test";
@@ -318,9 +313,16 @@ export function runChild(
 	});
 
 	return new Promise((resolve, reject) => {
-		const timer = setTimeout(() => {
+		// After a kill, reject only once the child has exited (so cleanup does not race its
+		// executable on Windows), or after 5 s if it never reports an exit.
+		let failure;
+		const killAndReject = (error) => {
+			failure = error;
 			child.kill("SIGKILL");
-			reject(
+			setTimeout(() => reject(error), 5000).unref();
+		};
+		const timer = setTimeout(() => {
+			killAndReject(
 				new Error(
 					`${fixture} ${childCase ?? ""}: no exit after ${limit} ms\nstdout:\n${stdout}\nstderr:\n${stderr}`,
 				),
@@ -335,9 +337,8 @@ export function runChild(
 					.then(
 						() => child.connected && child.send("continue"),
 						(error) => {
-							child.kill("SIGKILL");
 							clearTimeout(timer);
-							reject(error);
+							killAndReject(error);
 						},
 					);
 				return;
@@ -361,6 +362,10 @@ export function runChild(
 				}
 			}
 			clearTimeout(timer);
+			if (failure !== undefined) {
+				reject(failure);
+				return;
+			}
 			// Let the last stdout/stderr chunks arrive.
 			setImmediate(() => resolve({ code, signal, stdout, stderr, reports }));
 		});
@@ -406,14 +411,37 @@ export function tmpDir() {
 	return dir;
 }
 
-after(() => {
+// Windows refuses to delete a just-exited child's executable for a moment (the kernel is still
+// tearing down its image), so cleanup retries with real backoff. Not rmSync's own retries: before
+// Node 24.21 and 26.8 it does not retry Windows "permission denied" (nodejs/node#64698), and its
+// Windows delay is in the wrong unit. Up to ~10 s, then the error stands: a directory still locked
+// by then means a leaked handle or child process.
+const retriedCleanupCodes = new Set(["EPERM", "EBUSY", "EACCES", "ENOTEMPTY"]);
+
+after(async () => {
+	const failures = [];
 	for (const dir of tmpDirs) {
-		// Retries: on Windows a just-exited child or a virus scanner can hold a file briefly.
-		rmSync(dir, {
-			recursive: true,
-			force: true,
-			maxRetries: 5,
-			retryDelay: 200,
-		});
+		for (let attempt = 1; ; attempt++) {
+			try {
+				await rm(dir, { recursive: true, force: true });
+				break;
+			} catch (error) {
+				if (!retriedCleanupCodes.has(error.code) || attempt === 15) {
+					failures.push(error);
+					break;
+				}
+				await new Promise((done) =>
+					setTimeout(done, Math.min(100 * attempt, 1000)),
+				);
+			}
+		}
+	}
+	if (failures.length > 0) {
+		throw new AggregateError(
+			failures,
+			`temporary directories of ${process.argv[1]} could not be removed: ${failures
+				.map((error) => `${error.code} ${error.path}`)
+				.join(", ")}`,
+		);
 	}
 });
