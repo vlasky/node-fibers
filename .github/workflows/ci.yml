@@ -11,7 +11,8 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    # SPIKE branch: only .github/workflows/windows-spike.yml runs there.
+    branches: ["**", "!spike/windows-x64"]
     tags: ["v*"]
   pull_request:
 

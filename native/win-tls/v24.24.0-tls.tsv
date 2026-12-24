@@ -1,0 +1,32 @@
+0006:0x0008	L	v8::internal::wasm::WasmCodeRefS...	v8::internal::wasm::`anonymous namespace'::current_code_refs_scope
+0006:0x0010	G	int	v8::internal::trap_handler::g_thread_in_wasm_code
+0006:0x0018	G	v8::internal::LocalHeap*	v8::internal::g_current_local_heap_
+0006:0x0020	L	unsigned __int64	v8::internal::`anonymous namespace'::pending_layout_change_object_address
+0006:0x0028	L	v8::internal::MarkingBarrier*	v8::internal::`anonymous namespace'::current_marking_barrier
+0006:0x0030	L	int	v8::internal::`anonymous namespace'::thread_id
+0006:0x0038	G	v8::internal::Isolate::PerIsolat...	v8::internal::g_current_per_isolate_thread_data_
+0006:0x0040	G	v8::internal::Isolate*	v8::internal::g_current_isolate_
+0006:0x0048	L	v8::base::EnumSet<v8::internal::...	v8::internal::`anonymous namespace'::current_per_thread_assert_data
+0006:0x0050	L	bool	v8::internal::`anonymous namespace'::tls_singleton_taken
+0006:0x0058	L		v8::internal::`anonymous namespace'::tls_singleton_storage
+0006:0x0070	G	int	uv__crt_assert_enabled
+0006:0x0074	G	std::optional<lexer::lexer_error...	lexer::last_error
+0006:0x007c	G	std::optional<lexer::error_locat...	lexer::last_error_location
+0006:0x0088	L	unsigned __int64	counter
+0006:0x0090	G	unsigned __int64	seed
+0006:0x00a0	L	void*	v8::base::`anonymous namespace'::thread_stack_start
+0006:0x00a8	L	int	id
+0006:0x00b0	G	int	_Init_thread_epoch
+0006:0x00b4	G	bool	__tls_guard
+0006:0x00c0	L	TlsDtorNode*	dtor_list
+0006:0x00d0	L	TlsDtorNode	dtor_list_head
+0006:0x01d0	G	absl::base_internal::ThreadIdent...	absl::base_internal::thread_identity_ptr
+0006:0x01f8	G	v8::base::ContextualVariable<v8:...	v8::base::ContextualVariable<v8::internal::compiler::turboshaft::Tracing,v8::internal::compiler::turboshaft::Tracing>::top_
+0006:0x0200	G	v8::base::ContextualVariable<v8:...	v8::base::ContextualVariable<v8::internal::compiler::turboshaft::TypeInferenceReducerArgs,v8::internal::compiler::turboshaft::TypeInferenceReducerArgs>::top_
+0006:0x0208	L	std::unique_ptr<std::set<x509_st...	node::crypto::root_certs_from_users
+0006:0x0210	L	x509_store_st*	node::crypto::root_cert_store
+0006:0x0218	L	bool	node::crypto::has_cleanup_hook
+0006:0x0219	L	bool	node::is_in_uncaught_exception
+0006:0x021a	L	std::atomic<bool>	node::is_retrieving_js_stacktrace
+0006:0x0220	L	node::node_module*	node::thread_local_modpending
+0006:0x0228	L	node::builtins::BuiltinLoader	builtin_loader

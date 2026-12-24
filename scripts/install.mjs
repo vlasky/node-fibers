@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const root = path.join(import.meta.dirname, "..");
-const supported = ["linux-x64", "darwin-arm64"];
+const supported = ["linux-x64", "darwin-arm64", "win32-x64"]; // win32: SPIKE
 // glibc only on Linux: the prebuilt binaries and the thread-local layout assume it (musl, e.g.
 // Alpine, is not supported).
 const musl =

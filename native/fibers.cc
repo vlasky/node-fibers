@@ -79,6 +79,11 @@ constexpr size_t kCppStackReserve = 1024 * 1024;
 // than 4 GiB after a fiber ran aborts on Node 26 (IsOnCentralStack). No constant satisfies both
 // bounds for unlimited worker stacks; Linux has the same limit at 64 GiB.
 constexpr size_t kCentralStackSize = size_t{1} << 32;
+#elif defined(_WIN32)
+// SPIKE: Windows x64 stacks (thread and CreateFiberEx) can sit anywhere in the
+// 128 TiB user range, also below 4 GiB without high-entropy ASLR. 2 GiB: larger
+// than any stack, hopefully smaller than any stack's address (unverified).
+constexpr size_t kCentralStackSize = size_t{1} << 31;
 #else
 constexpr size_t kCentralStackSize = size_t{1} << 36;
 #endif
