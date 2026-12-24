@@ -516,7 +516,8 @@ delay-loaded `node.exe`.
 
 The Windows table: `scripts/win-tls-from-pdb.mjs --version vX.Y.Z` downloads a release's zip,
 `node_pdb.zip` (or `node_pdb.7z`) and standalone `node.exe`, checks each against the release's
-`SHASUMS256.txt`, and writes `native/win-tls/vX.Y.Z.json`; it needs `llvm-pdbutil`, and stops on
+`SHASUMS256.txt` (and, with `--keyring`, that file's signature against the Node.js release keys,
+as CI does), and writes `native/win-tls/vX.Y.Z.json`; it needs `llvm-pdbutil`, and stops on
 anything it can't account for (unparsed output, an unresolvable size, bytes of the TLS template
 that no record names and no reviewed rule explains). `scripts/win-tls-table.mjs` then regenerates
 `native/win_tls_table.h`. `.github/workflows/win-tls.yml` regenerates every committed entry when

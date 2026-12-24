@@ -60,7 +60,7 @@ function filesIn(dir, pattern) {
 function sourceCodes() {
 	const files = [
 		...filesIn(join(rootDir, "src"), /\.ts$/),
-		...filesIn(join(rootDir, "native"), /^[^/]+\.cc$/),
+		...filesIn(join(rootDir, "native"), /^[^/\\]+\.cc$/),
 	];
 	return new Set(
 		files.flatMap((file) => readFileSync(file, "utf8").match(CODE) ?? []),
@@ -100,7 +100,7 @@ function callTexts(source, name) {
 	return texts;
 }
 
-const testFiles = filesIn(testDir, /^[^/]+\.test\.mjs$/).filter(
+const testFiles = filesIn(testDir, /^[^/\\]+\.test\.mjs$/).filter(
 	(file) => !file.endsWith("readme.test.mjs"),
 );
 const testSources = testFiles.map((file) => readFileSync(file, "utf8"));

@@ -9,8 +9,11 @@
 //   node scripts/win-tls-from-pdb.mjs --version v26.15.1 --exe node.exe --pdb node.pdb
 //        (local files; no download and no checksum verification: development only)
 //   options: --pdbutil <path to llvm-pdbutil>  --out <dir>  --keep (keep the downloads)
+//            --keyring <pubring.kbx>: also check SHASUMS256.txt's signature with gpgv against the
+//            Node.js release keys (github.com/nodejs/release-keys, gpg/pubring.kbx); CI does
 //
-// Downloads (each verified against the release's SHASUMS256.txt before it is opened):
+// Downloads (each verified against the release's SHASUMS256.txt, whose signature is checked with
+// --keyring, before it is opened):
 // node-<version>-win-x64.zip (its node.exe is what the zip, the 7z, the MSI and most installers
 // ship), win-x64/node_pdb.zip (or node_pdb.7z, see below), and the standalone win-x64/node.exe, whose build identity is
 // recorded too: for v26.15.0 it is a different build without a published PDB
@@ -52,6 +55,7 @@ const exeArg = opt("--exe");
 const pdbArg = opt("--pdb");
 const pdbutil = opt("--pdbutil") ?? "llvm-pdbutil";
 const outDir = opt("--out") ?? path.join(root, "native", "win-tls");
+const keyring = opt("--keyring");
 const check = args.includes("--check");
 const keep = args.includes("--keep");
 
@@ -176,8 +180,37 @@ if (exePath === undefined) {
 	if (!shasumsRes.ok) {
 		fail(`${base}/SHASUMS256.txt: HTTP ${shasumsRes.status}`);
 	}
+	const shasumsText = await shasumsRes.text();
+	if (keyring !== undefined) {
+		// The release's signature over SHASUMS256.txt, by a Node.js releaser's key.
+		const sigRes = await fetch(`${base}/SHASUMS256.txt.sig`);
+		if (!sigRes.ok) fail(`${base}/SHASUMS256.txt.sig: HTTP ${sigRes.status}`);
+		fs.writeFileSync(path.join(tmp, "SHASUMS256.txt"), shasumsText);
+		fs.writeFileSync(
+			path.join(tmp, "SHASUMS256.txt.sig"),
+			Buffer.from(await sigRes.arrayBuffer()),
+		);
+		const r = spawnSync(
+			"gpgv",
+			[
+				"--keyring",
+				path.resolve(keyring),
+				path.join(tmp, "SHASUMS256.txt.sig"),
+				path.join(tmp, "SHASUMS256.txt"),
+			],
+			{ encoding: "utf8" },
+		);
+		if (r.status !== 0) {
+			fail(`SHASUMS256.txt: bad or unknown signature: ${r.stderr ?? r.error}`);
+		}
+		console.log(
+			`SHASUMS256.txt: ${(/Good signature from "([^"]*)"/.exec(r.stderr) ?? ["", "signature ok"])[1]}`,
+		);
+	} else {
+		console.log("SHASUMS256.txt: signature not checked (no --keyring)");
+	}
 	const shasums = new Map(
-		(await shasumsRes.text())
+		shasumsText
 			.split("\n")
 			.map((l) => /^([0-9a-f]{64}) {2}(\S+)$/.exec(l.trim()))
 			.filter(Boolean)
