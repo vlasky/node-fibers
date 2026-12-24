@@ -61,9 +61,12 @@ must use one or the other.
 - **Windows: an official `node.exe` that fibers knows.** `node.exe` has no symbol table, so fibers
   carries a table of the thread-locals of every official x64 build of Node.js 24 and 26 released
   before it, generated from the builds' published debug symbols (PDB) and identified by the
-  build's PDB GUID. Any other `node.exe` refuses to load with `ERR_FIBER_UNSUPPORTED_NODE`: a
-  release newer than this version of fibers (see [Upgrading Node.js](#upgrading-nodejs)), a
-  custom or patched build, Electron. `FIBERS_ALLOW_UNKNOWN_TLS` can't admit one. The `node.exe`
+  build's PDB GUID. What is checked is the build's identity: the PDB GUID and age recorded in
+  `node.exe` and the size of its TLS template. Any `node.exe` whose identity is not in the table
+  refuses to load with `ERR_FIBER_UNSUPPORTED_NODE`: a release newer than this version of fibers
+  (see [Upgrading Node.js](#upgrading-nodejs)), a custom build, Electron.
+  `FIBERS_ALLOW_UNKNOWN_TLS` can't admit one. A file patched without rebuilding it (for example
+  with different header flags) keeps its identity and is not detected. The `node.exe`
   of an official release's zip, 7z or MSI works, and so does an installer that unpacks one
   unchanged (version managers were not checked one by one); the `node.exe` that Meteor 3.5.2
   (Node 24.15.0), 3.6.3 (26.15.0) and 3.6.4 (26.15.1) bundle are official builds. One official
@@ -496,6 +499,7 @@ details it doesn't (message text, exact counters), and say so when they fail. An
 needs its own Node flags, stack size, resource limit or environment variable, or that may crash
 or exit, runs in a child process: `runChild("fixture-<subject>.mjs", { caseName, flags, env })`
 starts `test/fixture-<subject>.mjs`, which sends its results back with `report()`.
+The install-from-source test runs on Windows, or elsewhere with `FIBERS_TEST_SOURCE_BUILD=1`.
 `readme.test.mjs` checks that every error code in the source is in this README and tested, and
 that every API heading has a test.
 

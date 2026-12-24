@@ -11,7 +11,6 @@ export const DIR = {
 	IMPORT: 1,
 	DEBUG: 6,
 	TLS: 9,
-	LOAD_CONFIG: 10,
 	DELAY_IMPORT: 13,
 };
 
@@ -111,8 +110,9 @@ export function codeView(img) {
 	for (let p = base; p < base + d.size; p += 28) {
 		if (img.buf.readUInt32LE(p + 12) !== 2) continue; // IMAGE_DEBUG_TYPE_CODEVIEW
 		const sizeOfData = img.buf.readUInt32LE(p + 16);
+		const rva = img.buf.readUInt32LE(p + 20); // AddressOfRawData
 		const raw = img.buf.readUInt32LE(p + 24); // PointerToRawData
-		if (sizeOfData < 24 || raw + 24 > img.buf.length) {
+		if (sizeOfData < 24 || rva === 0 || raw + sizeOfData > img.buf.length) {
 			throw new Error("PE: bad CodeView record");
 		}
 		if (img.buf.toString("latin1", raw, raw + 4) !== "RSDS") continue;
@@ -180,15 +180,4 @@ export function imports(img) {
 		normal: read(DIR.IMPORT, 20, 12),
 		delay: read(DIR.DELAY_IMPORT, 32, 4),
 	};
-}
-
-/** Guard flags of the load configuration directory (0 when absent or too small). */
-export function guardFlags(img) {
-	const d = img.dir(DIR.LOAD_CONFIG);
-	if (d.rva === 0) return 0;
-	const p = img.off(d.rva, 4, "the load configuration");
-	const size = img.buf.readUInt32LE(p);
-	// IMAGE_LOAD_CONFIG_DIRECTORY64.GuardFlags is at offset 0x90.
-	if (size < 0x94) return 0;
-	return img.buf.readUInt32LE(img.off(d.rva + 0x90, 4, "GuardFlags"));
 }

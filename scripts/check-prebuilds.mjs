@@ -69,6 +69,7 @@ if (binaries.length === 0) {
 }
 
 let failed = false;
+let failedWindows = false;
 
 if (process.argv.includes("--release")) {
 	const present = binaries
@@ -209,7 +210,7 @@ for (const binary of binaries) {
 	if (name.includes(`${path.sep}win32-`)) {
 		const problems = windowsProblems(binary);
 		if (problems.length > 0) {
-			failed = true;
+			failedWindows = true;
 			for (const problem of problems) {
 				console.error(`check-prebuilds: ${name}: ${problem}`);
 			}
@@ -279,5 +280,7 @@ if (failed) {
 	console.error(
 		"check-prebuilds: build the binaries in an older image or with an older deployment target, or raise the Requirements in the README and the limits here.",
 	);
+}
+if (failed || failedWindows) {
 	process.exit(1);
 }

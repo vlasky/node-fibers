@@ -56,13 +56,14 @@ switch (command) {
 			const b = JSON.parse(
 				fs.readFileSync(path.join(dir, `v${v}.json`), "utf8"),
 			);
-			const key = JSON.stringify(
-				b.vars.map((x) => [
+			const key = JSON.stringify([
+				semver(v)[0],
+				...b.vars.map((x) => [
 					x.offset,
 					x.size,
 					x.name.replace(/std-[0-9a-f]+\.[^:]*/, "std"),
 				]),
-			);
+			]);
 			groups.set(key, v);
 		}
 		result = [...new Set(groups.values())].sort(byVersion);
@@ -75,6 +76,7 @@ switch (command) {
 		result = (await res.json())
 			.filter(
 				(r) =>
+					/^v\d+\.\d+\.\d+$/.test(r.version) &&
 					MAJORS.includes(semver(r.version)[0]) &&
 					r.files.includes("win-x64-zip"),
 			)
