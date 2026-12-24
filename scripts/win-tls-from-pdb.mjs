@@ -75,16 +75,31 @@ if ((exeArg === undefined) !== (pdbArg === undefined)) {
 //
 // - Module libcmt!tlssup: the CRT's _tls_start / _tls_end markers (tlssup.c), one byte each, at
 //   the template's start and end. Never read or written.
-// - A 1-byte or 4-byte region of the module that owns the preceding named thread-local, with
-//   nothing of another module in between: the initialisation guard clang emits for a
-//   thread-local with a dynamic initialiser (1 byte; 4 bytes, an MS ABI int guard, where the
-//   module was not built with LTO, e.g. LIEF in v26.0.0 and v26.1.0). Named "guard variable for
-//   <that variable>", as Itanium demangling names it on Linux.
+// - The initialisation guard clang emits for a thread-local with a dynamic initialiser: a 1-byte
+//   or 4-byte region (4 bytes, an MS ABI int guard, where the module was not built with LTO, e.g.
+//   LIEF in v26.0.0 and v26.1.0) of the module that owns the preceding named thread-local, with
+//   nothing in between but alignment (no other module's bytes, no unnamed bytes). Only the
+//   reviewed (variable, guard size) pairs in GUARDS qualify, each variable at most once; any other
+//   pair stops generation. Named "guard variable for <that variable>", as Itanium demangling
+//   names it on Linux.
 // - Alignment padding inside one contribution: a gap between two named variables shorter than
-//   the alignment the second can have (the largest power of two up to 16 dividing its offset, and
-//   no more than its size). No entry.
+//   both the alignment the second can have (the largest power of two up to 16 dividing its
+//   offset) and its size. No entry.
 // - Modules whose thread-locals are classified "leave" on every platform (Linux names them:
-//   absl::*, Rust's std::*): named "<module>::(unnamed)".
+//   absl::*, Rust's std::*): named "<module>::(unnamed)". In Abseil's thread_identity module
+//   (v26.3.0 and later) this covers the byte after the two unnamed 8-byte regions:
+//   thread_identity_ptr is constinit and has no guard.
+// Between contributions, only the alignment gap the next contribution asks for is allowed, the
+// contributions must cover the template from offset 0 to its end, and it must have no zero fill.
+const GUARDS = [
+	["node_base!environment::builtin_loader", 1],
+	["libnode!environment::builtin_loader", 1],
+	["v8_libbase!platform::id", 1],
+	["abseil!raw_hash_set::seed", 1],
+	["abseil!raw_hash_set::seed", 4],
+	["liblief!logging::context", 1],
+	["liblief!logging::context", 4],
+];
 const UNNAMED_MODULES = [
 	{ lib: /^abseil$/, obj: /^/ },
 	{ lib: /^node_crates$/, obj: /^std-[0-9a-f]+\./ },
@@ -109,8 +124,10 @@ async function pdbutilLines(argv, onLine) {
 	child.stderr.on("data", (d) => {
 		stderr += d;
 	});
-	const exited = new Promise((resolve, reject) => {
-		child.on("error", reject);
+	const exited = new Promise((resolve) => {
+		child.on("error", (error) =>
+			fail(`cannot run ${pdbutil}: ${error.message}`),
+		);
 		child.on("close", (code, signal) => resolve({ code, signal }));
 	});
 	for await (const line of createInterface({ input: child.stdout })) {
@@ -172,9 +189,16 @@ let standalone;
 
 if (exePath === undefined) {
 	tmp = fs.mkdtempSync(path.join(os.tmpdir(), `win-tls-${version}-`));
-	process.on("exit", () => {
+	const cleanUp = () => {
 		if (tmp && !keep) fs.rmSync(tmp, { recursive: true, force: true });
-	});
+	};
+	process.on("exit", cleanUp);
+	for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+		process.on(signal, () => {
+			cleanUp();
+			process.exit(128 + (os.constants.signals[signal] ?? 1));
+		});
+	}
 	const base = `https://nodejs.org/dist/${version}`;
 	const shasumsRes = await fetch(`${base}/SHASUMS256.txt`);
 	if (!shasumsRes.ok) {
@@ -366,7 +390,16 @@ const contribs = [];
 		if (m[1] !== ".tls") fail(`contribution to the TLS section named ${m[1]}`);
 		const mod = modules.get(Number(m[2]));
 		if (!mod) fail(`contribution of unknown module ${m[2]}`);
-		contribs.push({ mod, offset: Number(m[4]), size: Number(m[5]) });
+		const align = /IMAGE_SCN_ALIGN_(\d+)BYTES/.exec(
+			`${lines[i + 1] ?? ""} ${lines[i + 2] ?? ""}`,
+		);
+		if (!align) fail(`no alignment for the contribution at ${lines[i]}`);
+		contribs.push({
+			mod,
+			offset: Number(m[4]),
+			size: Number(m[5]),
+			align: Number(align[1]),
+		});
 	}
 	contribs.sort((a, b) => a.offset - b.offset);
 	if (contribs.length === 0) fail("no contributions to the TLS section");
@@ -381,6 +414,24 @@ const contribs = [];
 		if (i > 0 && c.offset < contribs[i - 1].offset + contribs[i - 1].size) {
 			fail(`contributions overlap at ${hex(c.offset)}`);
 		}
+		// Tiling: from offset 0, each contribution where the previous one ends, rounded up to its
+		// own alignment.
+		const prevEnd = i === 0 ? 0 : contribs[i - 1].offset + contribs[i - 1].size;
+		const expected = Math.ceil(prevEnd / c.align) * c.align;
+		if (c.offset !== expected) {
+			fail(
+				`the TLS template has bytes no contribution covers before ${hex(c.offset)} (expected the contribution at ${hex(expected)})`,
+			);
+		}
+	}
+	const last = contribs.at(-1);
+	if (!(last.mod.key === "libcmt!tlssup" && last.offset === tls.rawSize)) {
+		fail("the TLS template does not end with the CRT's _tls_end marker");
+	}
+	if (tls.zeroFill !== 0) {
+		fail(
+			`the TLS template has ${tls.zeroFill} bytes of zero fill, which no contribution covers`,
+		);
 	}
 }
 const contribAt = (offset) =>
@@ -720,6 +771,7 @@ const alignmentAt = (offset) => {
 };
 
 const unnamed = [];
+const guarded = new Set();
 for (const c of contribs) {
 	const end = c.offset + c.size;
 	const inside = vars.filter((v) => v.offset >= c.offset && v.offset < end);
@@ -750,14 +802,21 @@ for (const c of contribs) {
 			g.next === null &&
 			prev &&
 			prev.module === c.mod.key &&
-			!othersBetween
+			!othersBetween &&
+			!unnamed.some((u) => u.offset >= prev.offset + prev.size) &&
+			!guarded.has(prev.name)
 		) {
+			if (!GUARDS.some(([name, n]) => name === prev.name && n === size)) {
+				fail(
+					`a ${size}-byte region at ${hex(g.start)} after ${prev.name} looks like its init guard, but that pair is not in the reviewed list (GUARDS)`,
+				);
+			}
+			guarded.add(prev.name);
 			entry(`guard variable for ${prev.name}`, "guard");
 		} else if (
 			g.next !== null &&
 			g.start > c.offset &&
-			size < alignmentAt(g.end) &&
-			g.next.size >= alignmentAt(g.end)
+			size < Math.min(alignmentAt(g.end), g.next.size)
 		) {
 			// alignment padding
 		} else if (

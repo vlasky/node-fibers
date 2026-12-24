@@ -323,9 +323,9 @@
 		{
 			"offset": 824,
 			"size": 1,
-			"name": "guard variable for absl::base_internal::thread_identity_ptr",
+			"name": "abseil!thread_identity::(unnamed)",
 			"module": "abseil!thread_identity",
-			"origin": "guard"
+			"origin": "unnamed"
 		},
 		{
 			"offset": 832,
