@@ -15,23 +15,11 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 // node.exe CodeView (RSDS) GUID + age, matching node_pdb.zip, and the size of
-// the TLS template (EndAddressOfRawData - StartAddressOfRawData + SizeOfZeroFill).
-const BUILDS = [
-	{
-		version: "v24.24.0",
-		guid: "766357B9-1B0B-B757-4C4C-44205044422E",
-		age: 1,
-		templateSize: 0x2e1,
-		tsv: "native/win-tls/v24.24.0-tls.tsv",
-	},
-	{
-		version: "v26.15.1",
-		guid: "D231C9FE-AA05-A613-4C4C-44205044422E",
-		age: 1,
-		templateSize: 0x360,
-		tsv: "native/win-tls/v26.15.1-tls.tsv",
-	},
-];
+// the TLS template (EndAddressOfRawData - StartAddressOfRawData + SizeOfZeroFill),
+// one entry per build; the variables are in native/win-tls/<version>-tls.tsv.
+const BUILDS = JSON.parse(
+	readFileSync(join(root, "native/win-tls/builds.json"), "utf8"),
+).map((b) => ({ ...b, tsv: `native/win-tls/${b.version}-tls.tsv` }));
 
 const args = process.argv.slice(2);
 const builds = [];
