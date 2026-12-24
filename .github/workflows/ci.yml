@@ -89,7 +89,6 @@ jobs:
         run: pnpm run test:stress
 
   test:
-    if: github.ref != 'refs/heads/feature/windows'
     strategy:
       fail-fast: false
       matrix:
