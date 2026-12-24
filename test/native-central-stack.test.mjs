@@ -60,6 +60,8 @@ describe("native: V8's central-stack check with other stack sizes and addresses"
 			args: ["64"],
 			flags: ["--expose-gc"],
 			timeout: 120_000,
+			// 64 MiB of recursion several times: too slow under --deopt-every-n-times.
+			stress: false,
 		});
 		assertCleanExit(result, "worker");
 		const [{ exitCode, ...deep }] = result.reports;
