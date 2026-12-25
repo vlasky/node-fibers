@@ -137,9 +137,18 @@ function contextUnchanged(name, before) {
  * Fiber.wrap, plus a check that the fiber resumes in exactly the context it suspended in, so a
  * wrong context that is restored before the method returns is still caught.
  */
+// The highest live count seen just before a suspension (when concurrency is highest):
+// fibersCreated must stay close to it, since finished fibers are reused.
+let liveHighWater = 0;
+function noteLive() {
+	const { live } = Fiber.stats();
+	if (live > liveHighWater) liveHighWater = live;
+}
+
 function checkedWrap(fn, name) {
 	const wrapped = Fiber.wrap(fn);
 	return function (...args) {
+		noteLive();
 		const before = contextKey();
 		let out;
 		try {
@@ -978,6 +987,12 @@ legacyMethods({
 
 	"soak.background"(token, expect) {
 		const owner = expect.userId;
+		// The publication invocation this method itself runs with: null, unless Meteor leaked
+		// one into it (an unblocking publication of the connection). Its timer callbacks may
+		// show exactly that one and no other.
+		const methodPublication = describeInvocation(
+			DDP._CurrentPublicationInvocation.get(),
+		);
 		const jobs = [`${token}-defer`, `${token}-timeout`];
 		const job = (id) => () => {
 			const inFiberAtEntry = Fiber.inFiber();
@@ -1027,7 +1042,7 @@ legacyMethods({
 		};
 		Meteor.defer(job(jobs[0]));
 		Meteor.setTimeout(job(jobs[1]), rand(10, 100));
-		return { token, ...expect, jobs };
+		return { token, ...expect, jobs, methodPublication };
 	},
 
 	"soak.jobs"(token, expect, ids) {
@@ -1049,9 +1064,9 @@ legacyMethods({
 					token,
 					list: Array.from({ length: 200 }, (_, i) => `${token}-${i}`),
 				};
-				const started = Date.now();
+				const started = performance.now(); // monotonic: immune to clock steps
 				wait(ms);
-				const elapsed = Date.now() - started;
+				const elapsed = Math.round(performance.now() - started);
 				let ok = graph.token === token && graph.list[199] === `${token}-199`;
 				for (let i = 0; ok && i < buffer.length; i++)
 					ok = buffer[i] === (seed[i % 32] ^ (i & 0xff));
@@ -1080,6 +1095,7 @@ legacyMethods({
 						open();
 					}
 					const mine = `${token}/${i}`;
+					noteLive();
 					Fiber.await(gate);
 					wait(rand(0, 20));
 					assertThat(
@@ -1292,7 +1308,10 @@ legacyMethods({
 			[...refusalHandled.keys()].filter((k) => k.startsWith(`${of}:`));
 		for (let i = 0; i < 150 && keys().length === 0; i++) wait(20);
 		refusalChecked.add(of);
-		if (refusalChecked.size > 1000)
+		// The last 20,000 checked probes are kept (about 1.5 MiB once full, so the history does
+		// not keep growing the heap over hours); a duplicate callback arriving after 20,000
+		// further probes would no longer be recognised.
+		if (refusalChecked.size > 20_000)
 			refusalChecked.delete(refusalChecked.values().next().value);
 		const out = {};
 		for (const key of keys()) {
@@ -1532,13 +1551,16 @@ function verifyPub(where, token, sub, expect) {
 	verify(where, token, sub, expect, DDP._CurrentPublicationInvocation);
 }
 
-Meteor.publish("soak.board", function (token) {
+Meteor.publish("soak.board", function (token, unblockFirst = false) {
 	check(token, String);
+	check(unblockFirst, Boolean);
 	this.soakToken = token;
 	if (!this.userId) throw new Meteor.Error("soak-denied", "login required");
-	// No this.unblock() here: Meteor's ddp-server then leaks this publication's invocation into
-	// later methods of the connection (test/meteor-soak/README.md). The meteorUnblockLeak lane
-	// uses soak.boardUnblock on connections of its own instead.
+	// unblockFirst: this.unblock() before the lookup and its suspension, as legacy publications
+	// do. Only the connections marked for it ask for this, since Meteor's ddp-server then leaks
+	// this publication's invocation into later methods of the connection
+	// (test/meteor-soak/README.md); the client attributes that on those connections only.
+	if (unblockFirst) this.unblock();
 	const expect = { userId: this.userId, connId: this.connection?.id ?? null };
 	return inContext(token, () => {
 		verifyPub("board entry", token, this, expect);
@@ -1854,7 +1876,7 @@ function runWorkerJob(job) {
 }
 
 let statsRequestSeq = 0;
-function requestStats(entry, ms = 2000) {
+function requestStats(entry, ms = 5000) {
 	return new Promise((ok) => {
 		const reqId = ++statsRequestSeq;
 		const timer = setTimeout(() => {
@@ -2060,6 +2082,7 @@ WebApp.handlers.get("/soak/stats", async (req, res) => {
 		rejectedByConn: Object.fromEntries(rejectedByConn),
 		housekeepingTicks,
 		crudCounter: counter?.n ?? null,
+		liveHighWater,
 		ledgerCount,
 		listeners: process.listenerCount("soak-event"),
 		replicaSet,
@@ -2073,7 +2096,13 @@ WebApp.handlers.get("/soak/stats", async (req, res) => {
 
 WebApp.handlers.get("/soak/admin", async (req, res) => {
 	if (req.query.pause !== undefined) paused = req.query.pause === "1";
-	if (req.query.teardown) teardown = true;
+	// Pausing also waits for a housekeeping tick already running, so that the samples taken
+	// next see only the soak's own fibers.
+	for (let i = 0; paused && pending.housekeeping > 0 && i < 500; i++)
+		await new Promise((ok) => setTimeout(ok, 10));
+	if (req.query.resetLiveHighWater) liveHighWater = 0;
+	// Only for the server the driver means: it sends the boot id it knows.
+	if (req.query.teardown && req.query.bootId === bootId) teardown = true;
 	if (req.query.clearLogins) {
 		loginsByConn.clear();
 		rejectedByConn.clear();
@@ -2090,5 +2119,5 @@ WebApp.handlers.get("/soak/admin", async (req, res) => {
 		sendJson(res, 200, { shuttingDown: true });
 		return setTimeout(() => gracefulShutdown("http"), 50);
 	}
-	sendJson(res, 200, { paused });
+	sendJson(res, 200, { paused, teardown });
 });

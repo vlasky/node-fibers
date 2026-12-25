@@ -101,8 +101,11 @@ jobs:
         shell: bash
       - name: Soak test
         if: inputs.mode == 'soak'
-        # Ends before the job does, so that the report (rewritten after every drain) is kept.
-        timeout-minutes: 345
+        # The driver stops itself at 343 minutes (--max-minutes) and needs at most a couple more
+        # to clean up, the step stops at 350, the job at 360, so the artifact step always runs. Meteor's installer and the app's setup take
+        # up to about 15 minutes before this step's core load starts (Windows), reloads and the
+        # shutdown about 15 more: hence durations of at most 300 minutes.
+        timeout-minutes: 350
         env:
           PACKAGE: ${{ inputs.package }}
           RELEASE: ${{ matrix.release }}
@@ -111,7 +114,8 @@ jobs:
           LANES: ${{ inputs.lanes }}
           POOL: ${{ matrix.pool }}
         run: |
-          args=(--package "$PACKAGE" --minutes "$DURATION" --scenarios "$SCENARIOS" --report meteor-soak-report.json)
+          # --max-minutes ends the run (report written, failure) before the step's timeout.
+          args=(--package "$PACKAGE" --minutes "$DURATION" --scenarios "$SCENARIOS" --report meteor-soak-report.json --max-minutes 343)
           if [ -n "$LANES" ]; then args+=(--lanes "$LANES"); fi
           if [ "$POOL" != "default" ]; then args+=(--pool-size "$POOL"); fi
           set -o pipefail

@@ -105,6 +105,19 @@ export class Conn {
 		this.resumeToken = null;
 		this.reconnects = 0;
 		this.streamArrivals = [];
+		// pubUnblock: this connection's board publications call this.unblock() before their
+		// lookup (the legacy ordering). Meteor then leaks the publication's invocation into the
+		// connection's later methods; the background lane attributes exactly that, on these
+		// connections only, to Meteor.
+		this.pubUnblock = false;
+		this.pubTokens = new Set();
+	}
+
+	/** Remembers this connection's unblocking board publications (the last 500). */
+	notePublication(token) {
+		this.pubTokens.add(token);
+		if (this.pubTokens.size > 500)
+			this.pubTokens.delete(this.pubTokens.values().next().value);
 	}
 
 	get userId() {
@@ -237,10 +250,18 @@ async function httpJson(env, path, ms = CALL_MS) {
 	try {
 		body = JSON.parse(text);
 	} catch {
-		// meteor run's proxy answers 503 with plain text while the app restarts.
-		throw Object.assign(
-			new Error(`HTTP ${response.status} without JSON: ${text.slice(0, 80)}`),
-			{ name: "HttpDisruption" },
+		// Only meteor run's proxy, answering for an app that is down, counts as a disruption
+		// (and only inside a restart window): a 503 with exactly its "Unexpected error." text.
+		// Any other non-JSON answer (a malformed 200, an HTML 500 from the app) is a failure.
+		if (response.status === 503 && text === "Unexpected error.")
+			throw Object.assign(
+				new Error("meteor run's proxy: the app is down (503)"),
+				{
+					name: "HttpDisruption",
+				},
+			);
+		throw new SoakFailure(
+			`HTTP ${response.status} without JSON: ${text.slice(0, 80)}`,
 		);
 	}
 	return { status: response.status, body };
@@ -531,7 +552,7 @@ export const LANES = {
 
 	background: {
 		weight: 4,
-		async run({ conn, token }) {
+		async run({ conn, token, env }) {
 			const r = conn.ident(
 				await conn.call("soak.background", token),
 				token,
@@ -548,12 +569,25 @@ export const LANES = {
 				if (j.found.length === r.jobs.length) {
 					// Meteor timers run outside any method or publication: at the callback's entry,
 					// before its fiber's first suspension and after it, Meteor.userId() must throw
-					// and no invocation may be current. (The main lanes never use a publication's
-					// this.unblock(), whose Meteor leak would break this: see meteorUnblockLeak.)
-					const outside = (snap) =>
+					// and no invocation may be current. The one exception: on connections whose
+					// board publications unblock (pubUnblock), Meteor may have leaked such a
+					// publication into the method that scheduled the job, and the server reports
+					// which one (methodPublication). Then every snapshot of that job must show
+					// exactly that publication, with this connection's user, and nothing else;
+					// it is counted as the Meteor issue. Any other publication or user fails.
+					const leak = r.methodPublication;
+					const leakAllowed =
+						leak === null || (conn.pubUnblock && conn.pubTokens.has(leak));
+					expect(
+						leakAllowed,
+						`background: the method ran with publication ${leak}, not one of this connection's unblocking publications`,
+					);
+					const expectedUser =
+						leak === null ? "<outside invocation>" : conn.userId;
+					const asExpected = (snap) =>
 						snap?.method === null &&
-						snap.publication === null &&
-						snap.userId === "<outside invocation>";
+						snap.publication === leak &&
+						snap.userId === expectedUser;
 					for (const job of j.found)
 						expect(
 							job.runs === 1 &&
@@ -561,14 +595,15 @@ export const LANES = {
 								job.tenant === token &&
 								job.alsToken === token &&
 								job.inFiberAtEntry === false &&
-								job.userIdInTimer === "<outside invocation>" &&
-								outside(job.entry) &&
-								outside(job.before) &&
-								outside(job.after) &&
+								asExpected(job.entry) &&
+								asExpected(job.before) &&
+								asExpected(job.after) &&
+								job.userIdInTimer === expectedUser &&
 								job.before.job === job._id &&
 								job.after.job === job._id,
-							`background job: ${JSON.stringify(job)}`,
+							`background job (method publication ${leak}): ${JSON.stringify(job)}`,
 						);
+					if (leak !== null) env.counts.meteorPublicationLeakShared++;
 					return;
 				}
 				if (Date.now() > until)
@@ -637,9 +672,10 @@ export const LANES = {
 	board: {
 		weight: 5,
 		lock: "board",
-		async run({ conn, token, noChurn }) {
+		async run({ conn, token, noChurn, env }) {
 			const client = conn.client;
-			const sub = client.subscribe("soak.board", token);
+			if (conn.pubUnblock) conn.notePublication(token);
+			const sub = client.subscribe("soak.board", token, conn.pubUnblock);
 			if (!noChurn && Math.random() < 0.15) {
 				// Churn during setup: stop before ready.
 				const { error, lost } = await withDeadline(
@@ -671,6 +707,8 @@ export const LANES = {
 			if (lost) throw error;
 			expect(!error, `board: stop gave ${JSON.stringify(error)}`);
 			expect(docs.size === 0, `board: ${docs.size} documents left after nosub`);
+			// A full cycle (ready, stamp, nosub) of a publication that unblocked first.
+			if (conn.pubUnblock) env.counts.boardUnblockFirst++;
 		},
 	},
 

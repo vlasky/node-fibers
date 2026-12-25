@@ -21,8 +21,10 @@ node scripts/meteor-soak.mjs 3.6.4 --short --scenarios core --lanes crud,context
 
 In GitHub Actions: the "Meteor smoke test" workflow with `mode: soak`, one job per release,
 runner and pool size (`pool_sizes`, for example `["default", 0, 8]`), `duration` from 1 to 300
-minutes (setup, reloads and the shutdown add about 30 minutes, and jobs end at 6 hours; the soak
-step stops at 345 minutes so that the artifact step still runs). The job keeps the JSON report,
+minutes. Meteor's installer and the app's setup take up to about 15 minutes before the core load
+starts (Windows) and the reloads and shutdown about 15 more; the driver stops itself at 343
+minutes (`--max-minutes`, with the results so far and a failure), the step at 350 and the job at
+360, so the artifact step always runs. By hand there is no limit. The job keeps the JSON report,
 which the driver rewrites after every drain and on interruption, and the log as an artifact. A soak asked for on `windows-latest` runs on `windows-2022`: Meteor 3.6's
 accounts-password compiles argon2 on Windows with the node-gyp in Meteor's bundle, which does not
 recognise the Visual Studio 2026 (18) on `windows-latest`. Options: see the header of
@@ -33,18 +35,19 @@ recognise the Visual Studio 2026 (18) on `windows-latest`. Options: see the head
 They run in this order; `--scenarios` picks some.
 
 - **core**: sustained mixed load for `--minutes` (default 30; `--short`: 3; runs of 5 minutes or
-  less use short phases, so that they still get a burst and two drains). 6 users with 2
+  less use short phases, so that they still get a burst and two drains; the long cohort waits
+  5-45 s without `--short`, capped at a sixth of the core scenario). 6 users with 2
   connections each and 2 anonymous connections, 2 operation loops per connection, a cohort of
   long-parked fibers, bursts above the 120-fiber pool and periodic drains. Every lane below runs
-  at once; `--lanes` picks some.
+  at once; `--lanes` picks some (it is ignored, with a warning, when the core scenario is not selected).
 - **reload**: development reloads under light load. Server file edits make `meteor run` rebuild
   and restart the server; every third edit is a client-only change, which must not restart the
   server and must reach clients through autoupdate. After each one, every connection must
   reconnect, log in again with its resume token, get its subscription ready with the right
   documents and run operations correctly; there must be one server process, the workers must be
   up and no `ERR_FIBER_*` (such as `ERR_FIBER_ALREADY_LOADED`) may appear. After each cycle's
-  load the loops pause and the server must settle as at a drain (no live fiber, nothing pending),
-  so a leak that only starts after a reload fails too.
+  load the loops pause and the server must settle as at a drain (no live fiber, nothing pending,
+  also after a forced GC), so a leak that only starts after a reload fails too.
 - **shutdown**: with 10 methods parked for 2 minutes and a change-stream publication waiting,
   `SIGTERM` (Windows: an HTTP route that calls the same handler) starts the app's graceful
   shutdown, which runs a cleanup fiber (a Mongo write and read) and exits with code 0. With the
@@ -80,7 +83,7 @@ every answer, plus:
 | fanout            | nested `Fiber.run` tree (width 2-4, depth 2-3), children change the environment variable, one leaf may throw                                                                                                                                                                                                                                                             | sum, leaf count, stack-held data, child scopes isolated from the parent                                                                                                                                                                                                                                  |
 | calls             | `Meteor.callAsync` through `Fiber.wrap` from a method, and a call over `DDP.connect` from the server to itself                                                                                                                                                                                                                                                           | inner user and connection, a distinct connection for server-to-server DDP                                                                                                                                                                                                                                |
 | email             | `Email.sendAsync` through `Fiber.wrap`, captured by `Email.customTransport`                                                                                                                                                                                                                                                                                              | delivered once                                                                                                                                                                                                                                                                                           |
-| board             | publication that awaits an authorisation lookup in a fiber and returns a cursor (no `this.unblock()`: see the Meteor issues below); stamp a document, unsubscribe; 15% stop before ready (recorded apart as `board:churn`)                                                                                                                                               | documents at ready, the stamp arrives, nothing left after `nosub`; any document that is not one of the user's boards (by id and by merged owner, on every message) fails at once                                                                                                                         |
+| board             | publication that awaits an authorisation lookup in a fiber and returns a cursor; on the last user's two connections (and one reload connection) it calls `this.unblock()` before the lookup, the legacy ordering; stamp a document, unsubscribe; 15% stop before ready (recorded apart as `board:churn`)                                                                 | documents at ready, the stamp arrives, nothing left after `nosub`; any document that is not one of the user's boards (by id and by merged owner, on every message) fails at once                                                                                                                         |
 | manual            | manual publication over `observeChangesAsync` or `observeAsync`, enrichment of each document in its own fiber, `onStop`; 20% stop during setup (`manual:churn`)                                                                                                                                                                                                          | documents at ready, enrichment, the stamp arrives, nothing left; observers stopped (drain)                                                                                                                                                                                                               |
 | stream            | method opens `rawCollection().watch()`, writes tagged events, reads them with bounded waits, waits once more until a timeout, closes                                                                                                                                                                                                                                     | events in order, nothing extra                                                                                                                                                                                                                                                                           |
 | streamPub         | publication whose fiber waits on `changeStream.next()` and publishes events; `onStop` closes the stream                                                                                                                                                                                                                                                                  | events delivered in order, nothing extra up to the `nosub`; the waiting fiber ends after the close (drain)                                                                                                                                                                                               |
@@ -117,39 +120,56 @@ housekeeping in fibers and the `check` package run in every scenario.
   ledger (one document per acknowledged write, so a duplicate effect is a duplicate key) must
   hold exactly the writes acknowledged since the last drain, the shared `$inc` counter must equal
   all acknowledged writes, and the logins and refused logins the server's hooks saw must match
-  the client's record connection by connection. The memory sample itself must be idle as well,
-  with a GC that ran, and the server must confirm the pause.
-- **Memory**: from the first drain (after the warm-up, which includes a burst) to the last, after
-  forced GCs. A metric fails when it keeps rising: its Theil-Sen slope over all those drains
-  exceeds a limit that shrinks as the window grows (heap used `8 MiB/h x sqrt(30 min / window)`,
-  between 4 and 10 MiB/h; RSS the same shape between 16 and 96 MiB/h), its slope over the last
-  third of the drains is still at least half the limit (it has not levelled off), and it grew by
-  more than a floor (heap `max(4 MiB, 2%)`, RSS `max(64 MiB, 15%)`). Enforced with 5 drains or
-  more over 20 minutes or more, all with a forced GC; otherwise indicative. A 25-minute run with a
-  planted heap leak (about 45 MiB/h) fails; a clean 25-minute run had a slope of 5.6 MiB/h over the whole window and 1.4 MiB/h over its last third.
+  the client's record connection by connection. These are compared on a sample taken after a
+  forced GC (so nothing late escapes), then cleared, and memory is sampled after another GC.
+  Both samples must be idle; only a worker that does not answer is retried (three attempts), any
+  other problem fails at once. The server must confirm the pause.
+- **Memory**: judged by `scripts/meteor-soak/memory.mjs` on the drains from the end of the
+  warm-up on (a final drain within a minute of the previous one replaces it). The question is
+  whether memory is still growing: caches warm up and level off, a leak keeps growing, steadily
+  or late. A metric fails when it is still rising at the end (each of the last two steps above
+  its noise: heap 0.5 MiB, RSS 4 MiB), grew by more than a floor (heap `max(4 MiB, 2%)`; RSS the
+  median of the last third of the drains over the first third's, `max(32 MiB, 8%)`) and its
+  trend is steep (heap: Theil-Sen slope over the whole window or the last three drains above
+  4 MiB/h; RSS, which is noisy, the whole-window slope above 16 MiB/h). Enforced with 5 drains or
+  more over 20 minutes or more, all with a forced GC; otherwise indicative.
+  `node --test test/meteor-soak/memory.test.mjs` checks it on synthetic five-hour series from two
+  reviews (steady, slowing and late leaks fail; cache warming, a bounded RSS cache and one late
+  allocation pass; RSS noise passes) and on the series of a clean and a leaking 25-minute run.
 - **Reuse**: finished fibers are reused, so `fibersCreated` is the high-water mark of live fibers
-  however many operations ran: it must stay within `1.5 x` the highest concurrency observed plus
-  64, and when the peak exceeded the pool, stacks must have been released. Whether it levels off
-  over the second half is reported but never fails: a burst that coincides with more background
-  load can set a new, legitimate peak.
+  however many operations ran. The server samples `live` just before every suspension (when
+  concurrency is highest) and reports the highest value; at every drain `fibersCreated` may
+  exceed it by at most `max(32, 10%)`, so fibers stranded by a reuse defect fail even when the
+  counters stay consistent. When the peak exceeded the pool, stacks must have been released.
 - **Workers**: an unexpected worker exit, or an exit with another code than expected (0 for a
   retired worker, 1 for a terminated one), fails; a retiring worker must be idle, consistent,
-  with its pool size and no refused await before it is let go, and gone within 30 s; a worker
-  terminated with 5 fibers parked must report them.
+  with its pool size and no refused await before it is let go; the server only counts as idle
+  when every worker answers and none is still retiring; a worker terminated with 5 fibers
+  parked must report them. The server's pool size must be the one requested (`--pool-size`,
+  default 120), and workers inherit it.
 - **Coverage**: every selected lane (a full cycle; early unsubscribes are recorded apart), the
   long cohort and the bursts must have completed operations, and every refusal probe must have
   passed at least once; skipped operations (a busy lock or probe) are counted separately and never
   count as passes.
 - **Reload**: lost connections and timeouts are tolerated only between a server edit and the
-  recovery check after it (a lost socket, meteor run's proxy answering 503, a cut response);
-  recovery pauses the other loops and requires, per connection and within one 120 s deadline, a
-  new session, a resume login with the same user id, a full board subscription with its own
+  recovery check after it, and only those that show the old server down: a lost socket, a cut
+  response, or meteor run's proxy answering 503 with its own "Unexpected error." text. Any other
+  answer that is not JSON (a malformed 200, an HTML 500 from the app) fails at any time;
+  recovery pauses the other loops and requires, per connection and within one 120 s deadline from
+  the new server's readiness (the loops finishing their reconnects included), a new session, a resume login with the same user id, a full board subscription with its own
   documents and an identity-checked call. Client-only edits tolerate nothing.
-- **Teardown**: before stopping the app the driver asks the server to exit at once on SIGTERM
-  (Mongo stops at the same moment), then waits for meteor run to exit and for its output to end;
-  processes of the app are found as descendants of that meteor run or by the app directory as a
-  whole path component. Anything still running is killed, reported as a warning, and anything
-  surviving that fails the run. The verdict is decided only after this.
+- **Teardown**: the driver checks that its port and the next one (Mongo's) are free before it
+  starts meteor run. Before stopping the app it asks the server to exit at once on SIGTERM (Mongo
+  stops at the same moment), but only if it started that server and the server answers with the
+  boot id the driver knows (the server checks it); a "SOAK_SHUTDOWN failed" line is ignored only
+  when the server confirmed that request. It then waits for meteor run to exit and for its output to end. A
+  process is killed only when positively identified as this run's: recorded as a descendant of
+  the meteor run it started while that ancestor was alive (pid and start time, checked again
+  before the kill), and naming the app directory as a whole path component in its raw command
+  line; each is killed on its own, never as a tree. Others that name the app directory are left
+  alone; if one of them is a server or a mongod of the app directory, the run fails. Process
+  lists are read asynchronously, with a timeout, every 15 s. Anything killed is reported as a warning, anything surviving fails
+  the run. The verdict is decided only after this; a report whose last write fails fails it.
 
 ## Meteor issues found (to report upstream)
 
@@ -205,23 +225,26 @@ starts.
 
 The leak goes both ways (a method's `this.unblock()` leaks into a later subscription on the same
 connection too), and combined with a login change on the same connection (`setUserId`) it can
-show a different user's id. The main lanes avoid the combination that matters:
+show a different user's id. The soak never combines it with a login change: each core
+connection logs in once, before any of its operations, and never again (re-logins use fresh
+connections), so a leaked invocation always carries the connection's own user, which is what
+every identity check expects; any other user fails, as a fibers isolation failure.
 
-- no publication of the main lanes calls `this.unblock()`, so no publication invocation leaks
-  into methods or their timer callbacks; the background lane therefore tolerates nothing: a
-  timer callback that sees any invocation or any user, at entry, before or after its first
-  suspension, fails the run (a planted fault that shows the same connection's own publication
-  there fails too);
-- methods do call `this.unblock()` (the unblock, long and burst lanes need it), which can leak a
-  method invocation into a later subscription of the same connection, but each core connection
-  logs in once, before any of its operations, and never again (re-logins use fresh connections),
-  so that invocation always has the connection's own user, which is what every identity check
-  expects. Any other user still fails, as a fibers isolation failure.
+- Board publications that unblock before their lookup run only on the last user's two
+  connections (and on one reload connection). There, and only there, the background lane accepts
+  the leak, per job and exactly: the method that scheduled the job reports the publication
+  invocation it runs with (null unless Meteor leaked one into it), that must be one of the
+  connection's own unblocking publications, and every snapshot of the job (entry, before and
+  after its first suspension) must show exactly that publication with the connection's user,
+  and nothing else; it is counted as the Meteor issue. A job whose method ran clean tolerates
+  nothing. On every other connection a timer
+  callback that sees any invocation or user, at entry, before or after its first suspension,
+  fails (a planted fault showing the same connection's own publication there fails).
+- The meteorUnblockLeak lane exercises the leak deliberately on fresh connections and reports it
+  as a warning with a count (it reproduces on every probe with Meteor 3.5.2 and 3.6.4).
 
-The leak itself is exercised by the meteorUnblockLeak lane alone, on fresh connections, and is
-reported as the "known Meteor ddp-server unblock leak" warning with a count (it reproduces on
-every probe with Meteor 3.5.2 and 3.6.4). A standalone reproduction without fibers is kept
-outside this repository for the upstream report.
+A standalone reproduction without fibers is kept outside this repository for the upstream
+report.
 
 If `meteor add accounts-password` still fails on Windows, the driver falls back to accounts-base
 with a login handler of the app's own (the same hooks and resume logins run), and the report says
