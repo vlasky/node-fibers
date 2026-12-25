@@ -1,13 +1,13 @@
 name: macOS (best effort)
 
-# The suite on GitHub's hosted macOS arm64 runners, for pushes to branches and pull requests.
-# Those runners are often unavailable, so this is a separate check that does not hold up CI;
-# release tags test macOS on the maintainer's self-hosted Mac instead (ci.yml).
+# The suite on GitHub's hosted macOS arm64 runners, for pull requests and manual runs.
+# Those runners are often unavailable (jobs wait ~15 minutes for one, are cancelled and fail
+# the run), so this is a separate check that does not hold up CI, and it no longer runs on
+# every push; release tags test macOS on the maintainer's self-hosted Mac instead (ci.yml).
 
 on:
-  push:
-    branches: ["**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
