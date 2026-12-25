@@ -24,8 +24,11 @@ on:
         options: [smoke, soak]
         default: smoke
       duration:
-        description: "Soak: minutes of sustained load (at most 330: jobs end at 6 hours)"
+        description: "Soak: minutes of sustained load, 1 to 300 (setup, reloads and shutdown add up to about 30 more; jobs end at 6 hours)"
         default: "30"
+      pool_sizes:
+        description: 'Soak: Fiber.setPoolSize values, JSON list, one job each ("default" = 120), e.g. ["default", 0, 8]'
+        default: '["default"]'
       scenarios:
         description: "Soak: comma list of core, reload, shutdown"
         default: "core,reload,shutdown"
@@ -43,12 +46,21 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.os) }}
         release: ${{ fromJSON(inputs.releases) }}
+        pool: ${{ fromJSON(inputs.mode == 'soak' && inputs.pool_sizes || '["default"]') }}
     # The soak's app adds accounts-password, whose argon2 is compiled on Windows by the node-gyp
     # in Meteor's bundle; that node-gyp does not know windows-latest's Visual Studio 2026 (18),
     # so a soak asked for on windows-latest runs on windows-2022.
     runs-on: ${{ (inputs.mode == 'soak' && matrix.os == 'windows-latest') && 'windows-2022' || matrix.os }}
     timeout-minutes: ${{ inputs.mode == 'soak' && 360 || 40 }}
     steps:
+      - name: Check the mode
+        if: inputs.mode != 'smoke' && inputs.mode != 'soak'
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          echo "mode must be smoke or soak, not $MODE"
+          exit 1
+        shell: bash
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
@@ -59,8 +71,8 @@ jobs:
           DURATION: ${{ inputs.duration }}
         shell: bash
         run: |
-          if ! [[ "$DURATION" =~ ^[0-9]+(\.[0-9]+)?$ ]] || awk "BEGIN { exit !($DURATION > 330 || $DURATION < 1) }"; then
-            echo "duration must be a number of minutes from 1 to 330 (jobs end at 6 hours)"
+          if ! [[ "$DURATION" =~ ^[0-9]+(\.[0-9]+)?$ ]] || awk "BEGIN { exit !($DURATION > 300 || $DURATION < 1) }"; then
+            echo "duration must be a number of minutes from 1 to 300 (jobs end at 6 hours)"
             exit 1
           fi
       - name: Install Meteor (Windows)
@@ -89,15 +101,19 @@ jobs:
         shell: bash
       - name: Soak test
         if: inputs.mode == 'soak'
+        # Ends before the job does, so that the report (rewritten after every drain) is kept.
+        timeout-minutes: 345
         env:
           PACKAGE: ${{ inputs.package }}
           RELEASE: ${{ matrix.release }}
           DURATION: ${{ inputs.duration }}
           SCENARIOS: ${{ inputs.scenarios }}
           LANES: ${{ inputs.lanes }}
+          POOL: ${{ matrix.pool }}
         run: |
           args=(--package "$PACKAGE" --minutes "$DURATION" --scenarios "$SCENARIOS" --report meteor-soak-report.json)
           if [ -n "$LANES" ]; then args+=(--lanes "$LANES"); fi
+          if [ "$POOL" != "default" ]; then args+=(--pool-size "$POOL"); fi
           set -o pipefail
           node scripts/meteor-soak.mjs "$RELEASE" "${args[@]}" 2>&1 | tee meteor-soak.log
         shell: bash
@@ -105,7 +121,7 @@ jobs:
         if: always() && inputs.mode == 'soak'
         uses: actions/upload-artifact@v7
         with:
-          name: meteor-soak-${{ matrix.os }}-${{ matrix.release }}
+          name: meteor-soak-${{ matrix.os }}-${{ matrix.release }}-pool-${{ matrix.pool }}
           path: |
             meteor-soak-report.json
             meteor-soak.log

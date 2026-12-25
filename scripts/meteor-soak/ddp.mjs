@@ -280,6 +280,8 @@ class Subscription {
 	/** Resolves when predicate() holds, checked after every document message. */
 	until(predicate, ms, what) {
 		if (predicate()) return Promise.resolve();
+		// Already ended: no message will come to re-check the predicate.
+		if (this.stoppedWith?.lost) return Promise.reject(this.stoppedWith.error);
 		let waiter;
 		const promise = new Promise((resolve, reject) => {
 			waiter = { predicate, resolve, reject };

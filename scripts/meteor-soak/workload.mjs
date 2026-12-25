@@ -19,10 +19,13 @@ export class SoakFailure extends Error {
 	}
 }
 
+/** A server restart can look like any of these: a lost socket, a proxy 503, a cut response. */
 export const isDisruption = (error) =>
 	error instanceof ConnectionLost ||
 	error?.name === "ConnectionLost" ||
-	(error instanceof TypeError && /fetch failed/.test(error.message));
+	error?.name === "HttpDisruption" ||
+	error?.name === "TimeoutError" ||
+	(error instanceof TypeError && /fetch failed|terminated/.test(error.message));
 
 const CALL_MS = 20_000;
 let seq = 0;
@@ -102,14 +105,6 @@ export class Conn {
 		this.resumeToken = null;
 		this.reconnects = 0;
 		this.streamArrivals = [];
-		this.pubTokens = new Set();
-	}
-
-	/** Remembers the tokens of this connection's publications (the last 500). */
-	notePublication(token) {
-		this.pubTokens.add(token);
-		if (this.pubTokens.size > 500)
-			this.pubTokens.delete(this.pubTokens.values().next().value);
 	}
 
 	get userId() {
@@ -120,34 +115,39 @@ export class Conn {
 		const client = new DdpClient(this.env.wsUrl, {
 			onMessage: (c, msg) => this.onMessage(c, msg),
 		});
-		await client.connect();
-		if (this.username) {
-			const result = this.resumeToken
-				? await withDeadline(
-						client.loginWithToken(this.resumeToken),
-						CALL_MS,
-						"resume login",
-					)
-				: await withDeadline(
-						client.loginWithPassword(
-							this.username,
-							this.env.password,
-							this.env.loginOptions,
-						),
-						CALL_MS,
-						"password login",
+		try {
+			await client.connect();
+			if (this.username) {
+				const resume = this.resumeToken !== null;
+				const result = resume
+					? await withDeadline(
+							client.loginWithToken(this.resumeToken),
+							CALL_MS,
+							"resume login",
+						)
+					: await withDeadline(
+							client.loginWithPassword(
+								this.username,
+								this.env.password,
+								this.env.loginOptions,
+							),
+							CALL_MS,
+							"password login",
+						);
+				// The first login fixes the user's id; every later login must give the same one.
+				const known = this.env.users.get(this.username);
+				if (known !== undefined && known !== result.id)
+					throw new SoakFailure(
+						`login as ${this.username} gave user ${result.id}, before ${known}`,
 					);
-			// The first login fixes the user's id; every later login must give the same one.
-			const known = this.env.users.get(this.username);
-			if (known !== undefined && known !== result.id) {
-				client.close();
-				throw new SoakFailure(
-					`login as ${this.username} gave user ${result.id}, before ${known}`,
-				);
+				this.env.users.set(this.username, result.id);
+				this.resumeToken = result.token;
+				this.lastLogin = resume ? "resume" : "password";
+				this.env.noteLogin(client.session);
 			}
-			this.env.users.set(this.username, result.id);
-			this.resumeToken = result.token;
-			this.env.counts.loginOk++;
+		} catch (error) {
+			client.close(); // no half-open connection is left behind
+			throw error;
 		}
 		this.client = client;
 		return this;
@@ -157,11 +157,10 @@ export class Conn {
 	 * Reconnects after a lost connection (only where disruptions are expected). Retries only
 	 * transport failures; a refused login or a wrong user fails at once.
 	 */
-	ensure(deadlineMs = 180_000) {
+	ensure(until = Date.now() + 180_000) {
 		if (this.client?.open) return Promise.resolve();
 		// Several loops may notice the lost connection at once: one reconnect for all.
 		this.reconnecting ??= (async () => {
-			const until = Date.now() + deadlineMs;
 			for (;;) {
 				try {
 					await this.open();
@@ -182,19 +181,24 @@ export class Conn {
 		return this.reconnecting;
 	}
 
-	onMessage(_client, msg) {
+	onMessage(client, msg) {
 		if (msg.msg === "added" && msg.collection === "soak_stream")
 			this.streamArrivals.push({ id: msg.id, ...msg.fields });
-		// Documents of the private publications must belong to this connection's user.
+		// Documents of the private publications must be this user's boards: checked by id and by
+		// the merged owner field, on every added and changed message (with or without owner).
 		if (
 			(msg.msg === "added" || msg.msg === "changed") &&
-			(msg.collection === "soak_boards" || msg.collection === "soak_manual") &&
-			msg.fields?.owner !== undefined &&
-			msg.fields.owner !== this.userId
+			(msg.collection === "soak_boards" || msg.collection === "soak_manual")
 		) {
-			this.env.onViolation(
-				`${msg.collection} ${msg.id} of user ${msg.fields.owner} sent to ${this.username} (${this.userId})`,
-			);
+			const doc = client.docs(msg.collection).get(msg.id) ?? msg.fields;
+			const mine =
+				typeof msg.id === "string" &&
+				msg.id.startsWith(`board-${this.username}-`) &&
+				doc?.owner === this.userId;
+			if (!mine)
+				this.env.onViolation(
+					`${msg.collection} ${msg.id} (owner ${doc?.owner}) sent to ${this.username} (${this.userId})`,
+				);
 		}
 	}
 
@@ -228,7 +232,17 @@ async function httpJson(env, path, ms = CALL_MS) {
 	const response = await fetch(`${env.httpUrl}${path}`, {
 		signal: AbortSignal.timeout(ms),
 	});
-	const body = await response.json();
+	const text = await response.text();
+	let body;
+	try {
+		body = JSON.parse(text);
+	} catch {
+		// meteor run's proxy answers 503 with plain text while the app restarts.
+		throw Object.assign(
+			new Error(`HTTP ${response.status} without JSON: ${text.slice(0, 80)}`),
+			{ name: "HttpDisruption" },
+		);
+	}
 	return { status: response.status, body };
 }
 
@@ -481,6 +495,10 @@ export const LANES = {
 					"finallyCount",
 				);
 				expect(f.n === 1, `errors ${kind}: finally ran ${f.n} times`);
+				expect(
+					f.thrown === kind,
+					`errors ${kind}: the server threw ${f.thrown} (only the planned error may pass)`,
+				);
 			}
 			// The same connection keeps working.
 			const t3 = `${token}:p`;
@@ -513,7 +531,7 @@ export const LANES = {
 
 	background: {
 		weight: 4,
-		async run({ conn, token, env }) {
+		async run({ conn, token }) {
 			const r = conn.ident(
 				await conn.call("soak.background", token),
 				token,
@@ -528,34 +546,29 @@ export const LANES = {
 					"jobs",
 				);
 				if (j.found.length === r.jobs.length) {
-					for (const job of j.found) {
+					// Meteor timers run outside any method or publication: at the callback's entry,
+					// before its fiber's first suspension and after it, Meteor.userId() must throw
+					// and no invocation may be current. (The main lanes never use a publication's
+					// this.unblock(), whose Meteor leak would break this: see meteorUnblockLeak.)
+					const outside = (snap) =>
+						snap?.method === null &&
+						snap.publication === null &&
+						snap.userId === "<outside invocation>";
+					for (const job of j.found)
 						expect(
 							job.runs === 1 &&
 								job.owner === conn.userId &&
 								job.tenant === token &&
 								job.alsToken === token &&
 								job.inFiberAtEntry === false &&
-								job.before?.job === job._id &&
-								job.after?.job === job._id &&
-								job.before.method === null &&
-								job.after.method === null,
+								job.userIdInTimer === "<outside invocation>" &&
+								outside(job.entry) &&
+								outside(job.before) &&
+								outside(job.after) &&
+								job.before.job === job._id &&
+								job.after.job === job._id,
 							`background job: ${JSON.stringify(job)}`,
 						);
-						// Meteor timers clear the method invocation, so Meteor.userId() throws there,
-						// unless a publication of this connection called this.unblock(): Meteor 3.6
-						// then leaks that publication's invocation into later methods on the
-						// connection (reproduced without fibers), and Meteor.userId() returns its
-						// user. Count that; any other user is a failure.
-						if (job.userIdInTimer !== "<outside invocation>") {
-							expect(
-								job.userIdInTimer === conn.userId &&
-									conn.pubTokens.has(job.before.publication) &&
-									job.before.publication === job.after.publication,
-								`background job: Meteor.userId() in a timer ${JSON.stringify(job)}`,
-							);
-							env.counts.meteorPublicationLeak++;
-						}
-					}
 					return;
 				}
 				if (Date.now() > until)
@@ -626,7 +639,6 @@ export const LANES = {
 		lock: "board",
 		async run({ conn, token, noChurn }) {
 			const client = conn.client;
-			conn.notePublication(token);
 			const sub = client.subscribe("soak.board", token);
 			if (!noChurn && Math.random() < 0.15) {
 				// Churn during setup: stop before ready.
@@ -638,7 +650,9 @@ export const LANES = {
 				if (lost) throw error;
 				expect(!error, `board: stop gave ${JSON.stringify(error)}`);
 				await sleep(20);
-				return;
+				const left = client.docs("soak_boards").size;
+				expect(left === 0, `board: ${left} documents after an early stop`);
+				return "churn"; // recorded apart: it does not cover the full cycle
 			}
 			await withDeadline(sub.ready, CALL_MS, "board ready");
 			const mine = [0, 1, 2, 3].map((b) => `board-${conn.username}-${b}`);
@@ -666,7 +680,6 @@ export const LANES = {
 		async run({ conn, token, noChurn }) {
 			const client = conn.client;
 			const mode = pick(["changes", "observe"]);
-			conn.notePublication(token);
 			const sub = client.subscribe("soak.manual", token, mode);
 			const docs = client.docs("soak_manual");
 			if (!noChurn && Math.random() < 0.2) {
@@ -682,7 +695,7 @@ export const LANES = {
 					docs.size === 0,
 					`manual: ${docs.size} documents after an early stop`,
 				);
-				return;
+				return "churn";
 			}
 			await withDeadline(sub.ready, CALL_MS, "manual ready");
 			expect(
@@ -728,7 +741,6 @@ export const LANES = {
 		async run({ conn, token }) {
 			const client = conn.client;
 			conn.streamArrivals = [];
-			conn.notePublication(token);
 			const sub = client.subscribe("soak.streamPub", token);
 			await withDeadline(sub.ready, CALL_MS, "stream publication ready");
 			const t2 = `${token}:e`;
@@ -756,6 +768,11 @@ export const LANES = {
 			);
 			if (lost) throw error;
 			expect(!error, `stream publication stop: ${JSON.stringify(error)}`);
+			// Nothing more may have arrived up to the nosub.
+			expect(
+				conn.streamArrivals.length === 5,
+				`stream publication: ${conn.streamArrivals.length} events by the nosub`,
+			);
 			const t3 = `${token}:c`;
 			conn.ident(
 				await conn.call("soak.cleanupEvents", t3, token),
@@ -859,6 +876,40 @@ export const LANES = {
 		},
 	},
 
+	// The known Meteor ddp-server leak (test/meteor-soak/README.md), kept away from the other
+	// lanes: a fresh connection logs in once, subscribes to a publication that calls
+	// this.unblock() and calls a method right away; the method's timer callback reports what it
+	// sees. Seeing the publication counts as the Meteor issue (a warning); any other user fails.
+	meteorUnblockLeak: {
+		weight: 1,
+		async run({ conn, token, env }) {
+			const probe = new Conn(env, conn.username);
+			probe.resumeToken = conn.resumeToken;
+			await probe.open();
+			try {
+				const sub = probe.client.subscribe("soak.boardUnblock", token);
+				const t2 = `${token}:m`;
+				const r = probe.ident(
+					await probe.call("soak.leakProbe", t2),
+					t2,
+					"leakProbe",
+				);
+				await withDeadline(sub.ready, CALL_MS, "unblocking publication ready");
+				const seen = r.seen;
+				expect(
+					seen.method === null &&
+						(seen.userId === "<outside invocation>" ||
+							(seen.userId === probe.userId && seen.publication === token)),
+					`meteorUnblockLeak: the timer saw ${JSON.stringify(seen)}`,
+				);
+				if (seen.publication === token) env.counts.meteorPublicationLeak++;
+				else env.counts.meteorPublicationClean++;
+			} finally {
+				probe.client.close();
+			}
+		},
+	},
+
 	login: {
 		weight: 1,
 		async run({ conn, token, env }) {
@@ -881,7 +932,7 @@ export const LANES = {
 							expect(e.error === 403, `blocked login: ${JSON.stringify(e)}`),
 						"blocked login",
 					);
-					env.counts.blockedOk++;
+					env.noteRejected(client.session);
 					return;
 				}
 				if (roll < 0.3)
@@ -900,7 +951,7 @@ export const LANES = {
 						CALL_MS,
 						"resume",
 					);
-				env.counts.loginOk++;
+				env.noteLogin(client.session);
 				expect(
 					client.userId === conn.userId,
 					`login: user ${client.userId} != ${conn.userId}`,
@@ -962,6 +1013,10 @@ export async function runOp(
 		if (result === "skipped") {
 			env.recorder.skipped(lane);
 			return "skipped";
+		}
+		if (result === "churn") {
+			env.recorder.ok(`${lane}:churn`, performance.now() - started);
+			return "ok";
 		}
 		env.recorder.ok(lane, performance.now() - started);
 		return "ok";

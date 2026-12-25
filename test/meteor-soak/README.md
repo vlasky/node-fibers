@@ -13,15 +13,17 @@ dependencies; `scripts/meteor-soak/ddp.mjs`) and HTTP requests, and runs a small
 for the app's outbound `fetch()` calls.
 
 ```sh
-node scripts/meteor-soak.mjs 3.6.4 --package @vlasky/fibers@0.4.0 --short   # about 8 minutes
+node scripts/meteor-soak.mjs 3.6.4 --package @vlasky/fibers@0.4.0 --short   # 7-10 minutes with app setup
 node scripts/meteor-soak.mjs 3.6.4 --minutes 30                             # the workflow default
 node scripts/meteor-soak.mjs 3.6.4 --minutes 600 --scenarios core           # by hand, no upper limit
 node scripts/meteor-soak.mjs 3.6.4 --short --scenarios core --lanes crud,context,board
 ```
 
-In GitHub Actions: the "Meteor smoke test" workflow with `mode: soak`, one job per release and
-runner, `duration` from 1 to 330 minutes (jobs end at 6 hours). The job keeps the JSON report and
-the log as an artifact. A soak asked for on `windows-latest` runs on `windows-2022`: Meteor 3.6's
+In GitHub Actions: the "Meteor smoke test" workflow with `mode: soak`, one job per release,
+runner and pool size (`pool_sizes`, for example `["default", 0, 8]`), `duration` from 1 to 300
+minutes (setup, reloads and the shutdown add about 30 minutes, and jobs end at 6 hours; the soak
+step stops at 345 minutes so that the artifact step still runs). The job keeps the JSON report,
+which the driver rewrites after every drain and on interruption, and the log as an artifact. A soak asked for on `windows-latest` runs on `windows-2022`: Meteor 3.6's
 accounts-password compiles argon2 on Windows with the node-gyp in Meteor's bundle, which does not
 recognise the Visual Studio 2026 (18) on `windows-latest`. Options: see the header of
 `scripts/meteor-soak.mjs`.
@@ -30,7 +32,8 @@ recognise the Visual Studio 2026 (18) on `windows-latest`. Options: see the head
 
 They run in this order; `--scenarios` picks some.
 
-- **core**: sustained mixed load for `--minutes` (default 30; `--short`: 3). 6 users with 2
+- **core**: sustained mixed load for `--minutes` (default 30; `--short`: 3; runs of 5 minutes or
+  less use short phases, so that they still get a burst and two drains). 6 users with 2
   connections each and 2 anonymous connections, 2 operation loops per connection, a cohort of
   long-parked fibers, bursts above the 120-fiber pool and periodic drains. Every lane below runs
   at once; `--lanes` picks some.
@@ -39,44 +42,55 @@ They run in this order; `--scenarios` picks some.
   server and must reach clients through autoupdate. After each one, every connection must
   reconnect, log in again with its resume token, get its subscription ready with the right
   documents and run operations correctly; there must be one server process, the workers must be
-  up and no `ERR_FIBER_*` (such as `ERR_FIBER_ALREADY_LOADED`) may appear.
+  up and no `ERR_FIBER_*` (such as `ERR_FIBER_ALREADY_LOADED`) may appear. After each cycle's
+  load the loops pause and the server must settle as at a drain (no live fiber, nothing pending),
+  so a leak that only starts after a reload fails too.
 - **shutdown**: with 10 methods parked for 2 minutes and a change-stream publication waiting,
   `SIGTERM` (Windows: an HTTP route that calls the same handler) starts the app's graceful
-  shutdown, which runs a cleanup fiber (a Mongo write and read) and exits with code 0. Required:
-  the handler saw the parked fibers, the cleanup finished, exit code 0, no crash, the parked calls
-  end with the disconnect, and no server process is left.
+  shutdown, which runs a cleanup fiber (a Mongo write and read) and exits with code 0. With the
+  server's background work paused, exactly 11 fibers (the 10 methods and the consumer) must be
+  live before the signal and in the handler, which must be the one triggered; then the cleanup
+  finished, exit code 0, no crash, the parked calls end with the disconnect, and no server
+  process is left.
 
 ## Lanes of the core scenario
 
-Every operation carries a unique token. The server checks, before and after each suspension,
-`Meteor.userId()`, `this.userId`, `this.connection.id`, that the current Meteor invocation is
-its own, a `Meteor.EnvironmentVariable` and an `AsyncLocalStorage` store; a mismatch is a
-violation (logged as `SOAK_VIOLATION`, counted, returned as a `soak-violation` error). The
-client checks the token, its own user id and its own connection id in every answer, plus:
+Every operation carries a unique token. The server checks, at the entry and exit of every
+method and publication and after a throw, `Meteor.userId()`, `this.userId`,
+`this.connection.id`, that the current Meteor invocation is its own, a
+`Meteor.EnvironmentVariable` and an `AsyncLocalStorage` store. Every synchronous helper the app
+builds with `Fiber.wrap` (Mongo, timers, fetch, `Meteor.callAsync`, email, accounts, observers)
+also checks that the fiber resumes in exactly the context it suspended in (both invocations,
+both tokens, the timer's own scope), so a wrong context restored before the method returns is
+still caught. Any exception that leaves a method and was not planned (the errors lane marks its
+own) is a violation too. A mismatch is logged as `SOAK_VIOLATION`, counted and returned as a
+`soak-violation` error. The client checks the token, its own user id and its own connection id in
+every answer, plus:
 
-| lane       | what it does                                                                                                                                                                                                                                                                                                                                                             | checked                                                                                                                                                                                    |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| crud       | authenticated method: insert, find, update, wait, find, fetch, shared counter `$inc`, remove, through a `Fiber.wrap`'d collection layer                                                                                                                                                                                                                                  | owner, revision, value; acknowledged writes reconciled with the shared counter at every drain                                                                                              |
-| context    | waits on timers, Mongo and a rejected promise; nested `withValue`/`als.run` scopes, a throw inside one, large allocations                                                                                                                                                                                                                                                | identity after every wait; outer values restored                                                                                                                                           |
-| wrap       | shared helper `priceFor(repo, id)` with a `Fiber.wrap`'d prototype method; plain values, a receiver (`this`), a rejecting wrapped function                                                                                                                                                                                                                               | price, receiver, exactly one underlying call for the rejection                                                                                                                             |
-| http       | `WebApp.handlers` route with Mongo and the same shared helper, tenant in the scopes                                                                                                                                                                                                                                                                                      | status, owner, price; counted into the shared counter                                                                                                                                      |
-| fetch      | outbound `fetch()` (Node's, undici with wasm) and node-fetch, from methods and HTTP routes: delayed, chunked, 503, malformed JSON, aborted by `AbortSignal.timeout`                                                                                                                                                                                                      | body token, status, error names (`SyntaxError`, `TimeoutError`)                                                                                                                            |
-| errors     | `Meteor.Error` before and after a suspension, plain `Error` before and after, a rejecting wrapped function, a duplicate key, a `check` failure, a publication that throws after a suspension                                                                                                                                                                             | DDP error shape (plain errors sanitised to 500, `Match failed` 400), `finally` ran exactly once, the next call on the connection works                                                     |
-| unblock    | a method that calls `this.unblock()` and waits for a gate that only the next method on the same connection opens; and a method without it, which the next one must find finished                                                                                                                                                                                         | overlap with `unblock`, order without it                                                                                                                                                   |
-| background | `Meteor.defer` and `Meteor.setTimeout` callbacks start their own `Fiber.run` and write a job record                                                                                                                                                                                                                                                                      | ran once, outside a fiber at entry, environment variable and ALS token carried over, no method invocation, the callback's own ALS store after a wait                                       |
-| fanout     | nested `Fiber.run` tree (width 2-4, depth 2-3), children change the environment variable, one leaf may throw                                                                                                                                                                                                                                                             | sum, leaf count, stack-held data, child scopes isolated from the parent                                                                                                                    |
-| calls      | `Meteor.callAsync` through `Fiber.wrap` from a method, and a call over `DDP.connect` from the server to itself                                                                                                                                                                                                                                                           | inner user and connection, a distinct connection for server-to-server DDP                                                                                                                  |
-| email      | `Email.sendAsync` through `Fiber.wrap`, captured by `Email.customTransport`                                                                                                                                                                                                                                                                                              | delivered once                                                                                                                                                                             |
-| board      | publication that calls `this.unblock()`, awaits an authorisation lookup in a fiber and returns a cursor; stamp a document, unsubscribe; 15% stop before ready                                                                                                                                                                                                            | documents at ready, the stamp arrives, nothing left after `nosub`; any document of another user fails at once                                                                              |
-| manual     | manual publication over `observeChangesAsync` or `observeAsync`, enrichment of each document in its own fiber, `onStop`; 20% stop during setup                                                                                                                                                                                                                           | documents at ready, enrichment, the stamp arrives, nothing left; observers stopped (drain)                                                                                                 |
-| stream     | method opens `rawCollection().watch()`, writes tagged events, reads them with bounded waits, waits once more until a timeout, closes                                                                                                                                                                                                                                     | events in order, nothing extra                                                                                                                                                             |
-| streamPub  | publication whose fiber waits on `changeStream.next()` and publishes events; `onStop` closes the stream                                                                                                                                                                                                                                                                  | events delivered; the waiting fiber ends after the close (drain)                                                                                                                           |
-| worker     | job of 5-20 fibers in one of 3 worker threads, each with its own ALS token; workers are recycled after 40 jobs, and each burst starts one that is terminated with 5 fibers parked                                                                                                                                                                                        | results, worker stats identity, pool size inherited and stack size shared at creation, per-worker pool size (one worker uses 8)                                                            |
-| refusal    | each refusal from real Meteor code: wrapped call from a Meteor timer outside a fiber, in `AsyncResource.runInAsyncScope`, in `vm`, from `Runtime.evaluate` (inspector), `Fiber.run(async ...)`, a promise returned after a suspension, a late rejection of a refused await, `require()` of a module another fiber is loading, `Fiber.setStackSize` after the first fiber | the exact code, zero calls of the wrapped function, the fiber still suspends afterwards, the refused-await handler got late rejections exactly once, the next call on the connection works |
-| process    | `process.emit` of a test event inside a fiber and outside one, an unhandled rejection and an uncaught exception handled by listeners that start fibers                                                                                                                                                                                                                   | handled once, `Fiber.inFiber()` at listener entry, one listener                                                                                                                            |
-| login      | a fresh connection logs in by resume token or password, or as a user that `validateLoginAttempt` refuses                                                                                                                                                                                                                                                                 | user id, `whoami`; `onLogin` and `validateLoginAttempt` (both run in fibers) counted against the client at every drain                                                                     |
-| long       | cohort of 8 methods (`--short`: 4) parked 5-45 s (`--short`: 2-8 s) with 64 KiB of stack-held data                                                                                                                                                                                                                                                                       | data intact after the wait                                                                                                                                                                 |
-| burst      | a method starting 250 fibers that wait on one gate, plus 150 parked methods across connections                                                                                                                                                                                                                                                                           | peak `live` above 250, all results                                                                                                                                                         |
+| lane              | what it does                                                                                                                                                                                                                                                                                                                                                             | checked                                                                                                                                                                                                                                                                                                  |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| crud              | authenticated method: insert, find, update, wait, find, fetch, shared counter `$inc`, remove, through a `Fiber.wrap`'d collection layer                                                                                                                                                                                                                                  | owner, revision, value; per-token ledger and the shared counter reconciled at every drain                                                                                                                                                                                                                |
+| context           | waits on timers, Mongo and a rejected promise; nested `withValue`/`als.run` scopes, a throw inside one, large allocations                                                                                                                                                                                                                                                | identity after every wait; outer values restored                                                                                                                                                                                                                                                         |
+| wrap              | shared helper `priceFor(repo, id)` with a `Fiber.wrap`'d prototype method; plain values, a receiver (`this`), a rejecting wrapped function                                                                                                                                                                                                                               | price, receiver, exactly one underlying call for the rejection                                                                                                                                                                                                                                           |
+| http              | `WebApp.handlers` route with Mongo and the same shared helper, tenant in the scopes                                                                                                                                                                                                                                                                                      | status, owner, price; counted into the shared counter                                                                                                                                                                                                                                                    |
+| fetch             | outbound `fetch()` (Node's, undici with wasm) and node-fetch, from methods and HTTP routes: delayed, chunked, 503, malformed JSON, aborted by `AbortSignal.timeout`                                                                                                                                                                                                      | body token, status, error names (`SyntaxError`, `TimeoutError`)                                                                                                                                                                                                                                          |
+| errors            | `Meteor.Error` before and after a suspension, plain `Error` before and after, a rejecting wrapped function, a duplicate key, a `check` failure, a publication that throws after a suspension                                                                                                                                                                             | DDP error shape (plain errors sanitised to 500, `Match failed` 400), the server's record that the planned error, and no other, was thrown, `finally` ran exactly once, the next call on the connection works                                                                                             |
+| unblock           | a method that calls `this.unblock()` and waits for a gate that only the next method on the same connection opens; and a method without it, which the next one must find finished                                                                                                                                                                                         | overlap with `unblock`, order without it                                                                                                                                                                                                                                                                 |
+| background        | `Meteor.defer` and `Meteor.setTimeout` callbacks start their own `Fiber.run` and write a job record                                                                                                                                                                                                                                                                      | ran exactly once (a second run, even after the check, fails), outside a fiber and outside any method or publication at entry, before the first suspension and after it (`Meteor.userId()` throws in all three), environment variable and ALS token carried over, the callback's own ALS scope throughout |
+| fanout            | nested `Fiber.run` tree (width 2-4, depth 2-3), children change the environment variable, one leaf may throw                                                                                                                                                                                                                                                             | sum, leaf count, stack-held data, child scopes isolated from the parent                                                                                                                                                                                                                                  |
+| calls             | `Meteor.callAsync` through `Fiber.wrap` from a method, and a call over `DDP.connect` from the server to itself                                                                                                                                                                                                                                                           | inner user and connection, a distinct connection for server-to-server DDP                                                                                                                                                                                                                                |
+| email             | `Email.sendAsync` through `Fiber.wrap`, captured by `Email.customTransport`                                                                                                                                                                                                                                                                                              | delivered once                                                                                                                                                                                                                                                                                           |
+| board             | publication that awaits an authorisation lookup in a fiber and returns a cursor (no `this.unblock()`: see the Meteor issues below); stamp a document, unsubscribe; 15% stop before ready (recorded apart as `board:churn`)                                                                                                                                               | documents at ready, the stamp arrives, nothing left after `nosub`; any document that is not one of the user's boards (by id and by merged owner, on every message) fails at once                                                                                                                         |
+| manual            | manual publication over `observeChangesAsync` or `observeAsync`, enrichment of each document in its own fiber, `onStop`; 20% stop during setup (`manual:churn`)                                                                                                                                                                                                          | documents at ready, enrichment, the stamp arrives, nothing left; observers stopped (drain)                                                                                                                                                                                                               |
+| stream            | method opens `rawCollection().watch()`, writes tagged events, reads them with bounded waits, waits once more until a timeout, closes                                                                                                                                                                                                                                     | events in order, nothing extra                                                                                                                                                                                                                                                                           |
+| streamPub         | publication whose fiber waits on `changeStream.next()` and publishes events; `onStop` closes the stream                                                                                                                                                                                                                                                                  | events delivered in order, nothing extra up to the `nosub`; the waiting fiber ends after the close (drain)                                                                                                                                                                                               |
+| worker            | job of 5-20 fibers in one of 3 worker threads, each with its own ALS token; workers are recycled after 40 jobs, and each burst starts one that is terminated with 5 fibers parked                                                                                                                                                                                        | results, worker stats identity, pool size inherited and stack size shared at creation, per-worker pool size (one worker uses 8)                                                                                                                                                                          |
+| refusal           | each refusal from real Meteor code: wrapped call from a Meteor timer outside a fiber, in `AsyncResource.runInAsyncScope`, in `vm`, from `Runtime.evaluate` (inspector), `Fiber.run(async ...)`, a promise returned after a suspension, a late rejection of a refused await, `require()` of a module another fiber is loading, `Fiber.setStackSize` after the first fiber | the exact code, zero calls of the wrapped function, the fiber still suspends afterwards, the refused-await handler got late rejections exactly once, the next call on the connection works                                                                                                               |
+| process           | `process.emit` of a test event inside a fiber and outside one, an unhandled rejection and an uncaught exception handled by listeners that start fibers                                                                                                                                                                                                                   | handled once, `Fiber.inFiber()` at listener entry, one listener                                                                                                                                                                                                                                          |
+| login             | a fresh connection logs in by resume token or password, or as a user that `validateLoginAttempt` refuses                                                                                                                                                                                                                                                                 | user id, `whoami`; `onLogin` and `validateLoginAttempt` (both run in fibers) matched per connection id against the client's record at every drain                                                                                                                                                        |
+| meteorUnblockLeak | the known Meteor ddp-server leak, on fresh connections of its own: subscribe to a publication that calls `this.unblock()`, call a method at once, report what the method's timer callback sees                                                                                                                                                                           | seeing the publication counts as the Meteor issue (a warning with a count); any other user fails                                                                                                                                                                                                         |
+| long              | cohort of 8 methods (`--short`: 4) parked 5-45 s (`--short`: 2-8 s) with 64 KiB of stack-held data                                                                                                                                                                                                                                                                       | data intact after the wait, which must really have lasted (at least 75% of it: Node timers run on the event loop's cached time)                                                                                                                                                                          |
+| burst             | a method starting 250 fibers that wait on one gate, plus 150 parked methods across connections                                                                                                                                                                                                                                                                           | peak `live` above 250, all results, the parked methods really waited                                                                                                                                                                                                                                     |
 
 Accounts hooks (`onCreateUser`, `validateLoginAttempt`, `onLogin`), `Meteor.startup` (seeding
 users and documents in a fiber), `Meteor.settings` (a per-run nonce), `Meteor.setInterval`
@@ -102,27 +116,40 @@ housekeeping in fibers and the `check` package run in every scenario.
   `SERVER_NODE_OPTIONS=--expose-gc`) and a memory sample. While no operation has failed: the
   ledger (one document per acknowledged write, so a duplicate effect is a duplicate key) must
   hold exactly the writes acknowledged since the last drain, the shared `$inc` counter must equal
-  all acknowledged writes, and the login hooks must match the client's logins (as totals).
-- **Memory**: the baseline is the first drain, after the warm-up, which includes a burst. A
-  metric fails when its growth to the last drain exceeds its limit and the lowest of the last
-  third of the drains is above the highest of the first third (still rising): heap used
-  `max(16 MiB, 10% of the baseline)`, RSS `max(64 MiB, 15%)`. The slope is reported. With less
-  than 20 minutes between baseline and the last drain, memory is reported as indicative only.
+  all acknowledged writes, and the logins and refused logins the server's hooks saw must match
+  the client's record connection by connection. The memory sample itself must be idle as well,
+  with a GC that ran, and the server must confirm the pause.
+- **Memory**: from the first drain (after the warm-up, which includes a burst) to the last, after
+  forced GCs. A metric fails when it keeps rising: its Theil-Sen slope over all those drains
+  exceeds a limit that shrinks as the window grows (heap used `8 MiB/h x sqrt(30 min / window)`,
+  between 4 and 10 MiB/h; RSS the same shape between 16 and 96 MiB/h), its slope over the last
+  third of the drains is still at least half the limit (it has not levelled off), and it grew by
+  more than a floor (heap `max(4 MiB, 2%)`, RSS `max(64 MiB, 15%)`). Enforced with 5 drains or
+  more over 20 minutes or more, all with a forced GC; otherwise indicative. A 25-minute run with a
+  planted heap leak (about 45 MiB/h) fails; a clean 25-minute run had a slope of 5.6 MiB/h over the whole window and 1.4 MiB/h over its last third.
 - **Reuse**: finished fibers are reused, so `fibersCreated` is the high-water mark of live fibers
   however many operations ran: it must stay within `1.5 x` the highest concurrency observed plus
-  64; with 5 drains or more it must level off (at most `max(32, 10%)` growth over the second half,
-  indicative under 20 minutes); and when the peak exceeded the pool, stacks must have been
-  released.
-- **Workers**: an unexpected worker exit fails; a retiring worker must be idle, consistent, with
-  its pool size and no refused await before it is let go; a worker terminated with 5 fibers
-  parked must report them and exit with code 1.
-- **Coverage**: every selected lane, the long cohort and the bursts must have completed
-  operations, and every refusal probe must have passed at least once; skipped operations (a busy
-  lock or probe) are counted separately and never count as passes.
+  64, and when the peak exceeded the pool, stacks must have been released. Whether it levels off
+  over the second half is reported but never fails: a burst that coincides with more background
+  load can set a new, legitimate peak.
+- **Workers**: an unexpected worker exit, or an exit with another code than expected (0 for a
+  retired worker, 1 for a terminated one), fails; a retiring worker must be idle, consistent,
+  with its pool size and no refused await before it is let go, and gone within 30 s; a worker
+  terminated with 5 fibers parked must report them.
+- **Coverage**: every selected lane (a full cycle; early unsubscribes are recorded apart), the
+  long cohort and the bursts must have completed operations, and every refusal probe must have
+  passed at least once; skipped operations (a busy lock or probe) are counted separately and never
+  count as passes.
 - **Reload**: lost connections and timeouts are tolerated only between a server edit and the
-  recovery check after it; recovery pauses the other loops and requires, per connection, a
-  reconnect, a resume login with the same user id, a full board subscription with its own
+  recovery check after it (a lost socket, meteor run's proxy answering 503, a cut response);
+  recovery pauses the other loops and requires, per connection and within one 120 s deadline, a
+  new session, a resume login with the same user id, a full board subscription with its own
   documents and an identity-checked call. Client-only edits tolerate nothing.
+- **Teardown**: before stopping the app the driver asks the server to exit at once on SIGTERM
+  (Mongo stops at the same moment), then waits for meteor run to exit and for its output to end;
+  processes of the app are found as descendants of that meteor run or by the app directory as a
+  whole path component. Anything still running is killed, reported as a warning, and anything
+  surviving that fails the run. The verdict is decided only after this.
 
 ## Meteor issues found (to report upstream)
 
@@ -160,8 +187,7 @@ starts.
    On one DDP connection, `sub p(false)` then `method m` returns `{inMethod: null, inDefer: null}`;
    `sub p(true)` then `method m` returns `{inMethod: "p", inDefer: "p"}`. The unblocked
    publication evidently lets the session process the next message inside the publication's
-   async context. The soak's background lane accepts this only for the connection's own user and
-   reports how often it happened.
+   async context (the next message must already be queued when `unblock()` runs).
 
 2. **accounts-password does not install on Windows with Visual Studio 2026** (Meteor 3.6.4,
    accounts-password 3.3.5). Adding the package rebuilds argon2 with
@@ -177,18 +203,25 @@ starts.
 
 ### How the soak keeps issue 1 apart from a fibers isolation failure
 
-The leak goes both ways (a method's `this.unblock()` leaks into a later subscription on the
+The leak goes both ways (a method's `this.unblock()` leaks into a later subscription on the same
 connection too), and combined with a login change on the same connection (`setUserId`) it can
-show a different user's id. The soak never combines the two: each core connection logs in once,
-before any of its operations, and never again; re-logins (the login lane, reload recovery) use a
-fresh connection or a new one after a restart. So on any connection the leak can only show that
-connection's own user. Every identity check (the server's `verify()` and the client's check of
-the user id and connection id in every answer) therefore keeps failing the run for any other
-user, as a fibers isolation failure. The only tolerance is in the background lane: a Meteor timer
-callback may see its own user through a leaked publication invocation (the snapshot must name a
-publication of that connection, and the user must be the connection's), which is counted and
-reported as the "known Meteor ddp-server unblock leak" warning, never as a pass of a check that
-expected another user.
+show a different user's id. The main lanes avoid the combination that matters:
+
+- no publication of the main lanes calls `this.unblock()`, so no publication invocation leaks
+  into methods or their timer callbacks; the background lane therefore tolerates nothing: a
+  timer callback that sees any invocation or any user, at entry, before or after its first
+  suspension, fails the run (a planted fault that shows the same connection's own publication
+  there fails too);
+- methods do call `this.unblock()` (the unblock, long and burst lanes need it), which can leak a
+  method invocation into a later subscription of the same connection, but each core connection
+  logs in once, before any of its operations, and never again (re-logins use fresh connections),
+  so that invocation always has the connection's own user, which is what every identity check
+  expects. Any other user still fails, as a fibers isolation failure.
+
+The leak itself is exercised by the meteorUnblockLeak lane alone, on fresh connections, and is
+reported as the "known Meteor ddp-server unblock leak" warning with a count (it reproduces on
+every probe with Meteor 3.5.2 and 3.6.4). A standalone reproduction without fibers is kept
+outside this repository for the upstream report.
 
 If `meteor add accounts-password` still fails on Windows, the driver falls back to accounts-base
 with a login handler of the app's own (the same hooks and resume logins run), and the report says
@@ -208,5 +241,5 @@ so in a "warn" line; it is a last resort, since legacy apps use accounts-passwor
 - Real mail delivery and other external services: email goes to `Email.customTransport`.
 - A production bundle (`meteor build`) with a separate Mongo: the soak runs `meteor run`, as the
   smoke test does, which also makes the reload scenario possible.
-- `Fiber.setPoolSize(0)` or a small pool for the main thread is an option (`--pool-size`), not
-  part of the default run.
+- `Fiber.setPoolSize(0)` or a small pool for the main thread is an option (`--pool-size`, the
+  workflow's `pool_sizes`), not part of the default run.

@@ -60,6 +60,9 @@ const counters = {
 	workerUnexpectedExits: 0,
 	workerRetireProblems: 0,
 	refusalDuplicates: 0,
+	unexpectedErrors: 0,
+	contextChanged: 0,
+	timerRanTwice: 0,
 };
 const recentViolations = [];
 const pending = {
@@ -81,6 +84,8 @@ const hooks = {
 	loginConnMismatch: 0,
 };
 const finallyCounts = new Map();
+const jobRuns = new Map();
+const errorSeen = new Map();
 const refusalHandled = new Map();
 const refusalChecked = new Set();
 const processAcks = new Map();
@@ -101,8 +106,56 @@ function assertThat(condition, where, token, problem) {
 	if (!condition) violation(where, token, [problem]);
 }
 
-const wait = Fiber.wrap(
+// The context a fiber runs in: its Meteor invocations, both context tokens and the job scope.
+const contextKey = () => [
+	DDP._CurrentMethodInvocation.get(),
+	DDP._CurrentPublicationInvocation.get(),
+	Tenant.get(),
+	als.getStore(),
+	jobAls.getStore(),
+	Fiber.inFiber(),
+];
+
+function contextUnchanged(name, before) {
+	const after = contextKey();
+	const changed = [
+		"method invocation",
+		"publication invocation",
+		"EnvironmentVariable",
+		"AsyncLocalStorage",
+		"job scope",
+		"inFiber",
+	].filter((_, i) => after[i] !== before[i]);
+	if (changed.length === 0) return;
+	counters.contextChanged++;
+	const text = `context changed across a suspension in ${name}: ${changed.join(", ")}`;
+	console.log(`SOAK_VIOLATION ${text}`);
+	throw new Meteor.Error("soak-violation", text);
+}
+
+/**
+ * Fiber.wrap, plus a check that the fiber resumes in exactly the context it suspended in, so a
+ * wrong context that is restored before the method returns is still caught.
+ */
+function checkedWrap(fn, name) {
+	const wrapped = Fiber.wrap(fn);
+	return function (...args) {
+		const before = contextKey();
+		let out;
+		try {
+			out = wrapped.apply(this, args);
+		} catch (error) {
+			contextUnchanged(name, before);
+			throw error;
+		}
+		contextUnchanged(name, before);
+		return out;
+	};
+}
+
+const wait = checkedWrap(
 	(ms, value) => new Promise((ok) => setTimeout(ok, ms, value)),
+	"wait",
 );
 const rand = (lo, hi) => lo + Math.floor(Math.random() * (hi - lo + 1));
 
@@ -154,6 +207,18 @@ function verify(where, token, invocation, expect, current) {
 	if (problems.length > 0) violation(where, token, problems);
 }
 
+const plannedError = (error, token) =>
+	error?.soakExpected === token ||
+	(error instanceof Meteor.Error && /^soak-/.test(String(error.error)));
+
+/** An exception nobody planned: logged (which fails the run) with where it happened. */
+function unexpectedError(where, token, error) {
+	counters.unexpectedErrors++;
+	console.log(
+		`SOAK_VIOLATION unexpected exception in ${where} [${token}]: ${error?.code ?? ""} ${error?.stack ?? error}`,
+	);
+}
+
 /** Runs fn in a fiber inside the token's EnvironmentVariable and AsyncLocalStorage scopes. */
 function inContext(token, fn) {
 	return Tenant.withValue(token, () => als.run({ token }, () => Fiber.run(fn)));
@@ -184,7 +249,22 @@ function legacyMethods(defs) {
 					expect,
 					DDP._CurrentMethodInvocation,
 				);
-				const out = fn.call(this, token, expect, ...args);
+				let out;
+				try {
+					out = fn.call(this, token, expect, ...args);
+				} catch (error) {
+					// The identity must hold after a throw too, and only planned failures (the
+					// errors lane's, soak-* Meteor.Errors) may leave a method.
+					verify(
+						`${name} after a throw`,
+						token,
+						this,
+						expect,
+						DDP._CurrentMethodInvocation,
+					);
+					if (!plannedError(error, token)) unexpectedError(name, token, error);
+					throw error;
+				}
 				verify(
 					`${name} exit`,
 					token,
@@ -238,7 +318,7 @@ const syncImpl = {
 	},
 };
 for (const [name, impl] of Object.entries(syncImpl))
-	SyncCollection.prototype[name] = Fiber.wrap(impl);
+	SyncCollection.prototype[name] = checkedWrap(impl, `collection.${name}`);
 
 const SyncDocs = new SyncCollection(Docs);
 const SyncBoards = new SyncCollection(Boards);
@@ -255,24 +335,37 @@ function priceFor(repo, id) {
 	return doc ? Math.round(doc.n * 121) / 100 : null;
 }
 
-const callMethod = Fiber.wrap((name, ...args) =>
-	Meteor.callAsync(name, ...args),
+const callMethod = checkedWrap(
+	(name, ...args) => Meteor.callAsync(name, ...args),
+	"callMethod",
 );
 // Node's own fetch (undici, which parses HTTP with wasm). The app leaves out Meteor's `fetch`
 // package on purpose: its export is assigned to the global `fetch`, replacing Node's with
 // node-fetch for the whole server. node-fetch, the library behind that package, is covered by
 // the "nodeFetch" mode instead.
 const nodeFetch = require("node-fetch");
-const syncFetch = Fiber.wrap((url, options) => globalThis.fetch(url, options));
-const syncNodeFetch = Fiber.wrap((url, options) =>
-	(nodeFetch.default ?? nodeFetch)(url, options),
+const syncFetch = checkedWrap(
+	(url, options) => globalThis.fetch(url, options),
+	"syncFetch",
 );
-const syncJson = Fiber.wrap((response) => response.json());
-const syncText = Fiber.wrap((response) => response.text());
-const sendEmail = Fiber.wrap((options) => Email.sendAsync(options));
-const createUser = Fiber.wrap((options) => Accounts.createUserAsync(options));
-const setPassword = Fiber.wrap((userId, password, options) =>
-	Accounts.setPasswordAsync(userId, password, options),
+const syncNodeFetch = checkedWrap(
+	(url, options) => (nodeFetch.default ?? nodeFetch)(url, options),
+	"syncNodeFetch",
+);
+const syncJson = checkedWrap((response) => response.json(), "syncJson");
+const syncText = checkedWrap((response) => response.text(), "syncText");
+const sendEmail = checkedWrap(
+	(options) => Email.sendAsync(options),
+	"sendEmail",
+);
+const createUser = checkedWrap(
+	(options) => Accounts.createUserAsync(options),
+	"createUser",
+);
+const setPassword = checkedWrap(
+	(userId, password, options) =>
+		Accounts.setPasswordAsync(userId, password, options),
+	"setPassword",
 );
 
 // ---- accounts and hooks ------------------------------------------------------------------
@@ -298,6 +391,7 @@ Accounts.validateLoginAttempt((attempt) =>
 		wait(rand(0, 3));
 		if (user?.username === "soakblocked") {
 			hooks.validateRejected++;
+			countPerConnection(rejectedByConn, attempt.connection?.id);
 			return false;
 		}
 		return true;
@@ -322,8 +416,17 @@ Accounts.onLogin((info) =>
 			);
 		}
 		hooks.onLogin++;
+		countPerConnection(loginsByConn, info.connection?.id);
 	}),
 );
+
+// Logins and refusals per connection id, compared with the client's own record at drains
+// (then cleared): totals alone could hide a duplicate for one login and a miss for another.
+const loginsByConn = new Map();
+const rejectedByConn = new Map();
+function countPerConnection(map, connId) {
+	map.set(String(connId), (map.get(String(connId)) ?? 0) + 1);
+}
 
 Accounts.onLoginFailure(() => {
 	hooks.onLoginFailure++;
@@ -378,8 +481,9 @@ Meteor.startup(async () => {
 // Windows, which fails on GitHub's runners) accounts-base with a login handler of its own: the
 // same hooks (onCreateUser, validateLoginAttempt, onLogin) and resume logins either way.
 const passwordAccounts = Boolean(Package["accounts-password"]);
-const insertUserDoc = Fiber.wrap((options, user) =>
-	Accounts.insertUserDoc(options, user),
+const insertUserDoc = checkedWrap(
+	(options, user) => Accounts.insertUserDoc(options, user),
+	"insertUserDoc",
 );
 const passwordDigest = createHash("sha256").update(PASSWORD).digest("hex");
 if (!passwordAccounts)
@@ -491,9 +595,10 @@ const originalDebug = Meteor._debug;
 let droppedLast = false;
 Meteor._debug = function (...args) {
 	const first = typeof args[0] === "string" ? args[0] : "";
-	// Meteor follows a sanitized exception with a second message about it.
+	// Only the errors lane's planned failures (marked SOAK_EXPECTED) are dropped, and the
+	// "Sanitized and reported" message Meteor prints right after each of them.
 	if (
-		args.some((a) => typeof a === "string" && a.includes("'soak.errors'")) ||
+		args.some((a) => typeof a === "string" && a.includes("SOAK_EXPECTED")) ||
 		(droppedLast && first.startsWith("Sanitized and reported to the client as"))
 	) {
 		droppedLast = !first.startsWith("Sanitized");
@@ -522,18 +627,26 @@ function gracefulShutdown(how) {
 		return SyncMarks.findOne({ _id: `shutdown-${bootId}` });
 	}).then(
 		(mark) => {
-			console.log(
-				`SOAK_SHUTDOWN done ${JSON.stringify({ marked: mark?.how === how, live: Fiber.stats().live })}`,
+			// Exit only once the line is written: a pipe write can be cut off by process.exit().
+			process.stdout.write(
+				`SOAK_SHUTDOWN done ${JSON.stringify({ marked: mark?.how === how, live: Fiber.stats().live })}\n`,
+				() => process.exit(0),
 			);
-			process.exit(0);
 		},
 		(error) => {
-			console.log(`SOAK_SHUTDOWN failed ${error.stack}`);
-			process.exit(3);
+			process.stdout.write(`SOAK_SHUTDOWN failed ${error.stack}\n`, () =>
+				process.exit(3),
+			);
 		},
 	);
 }
-process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+// When the driver tears the app down it stops Mongo at the same time: then exit at once
+// instead of waiting for Mongo in the graceful path (/soak/admin?teardown=1).
+let teardown = false;
+process.on("SIGTERM", () => {
+	if (teardown) process.exit(0);
+	gracefulShutdown("SIGTERM");
+});
 
 // ---- methods -----------------------------------------------------------------------------
 
@@ -728,8 +841,14 @@ legacyMethods({
 	},
 
 	"soak.errors"(token, expect, kind) {
-		const seen = () =>
-			finallyCounts.set(token, (finallyCounts.get(token) ?? 0) + 1);
+		// Every planned failure is marked (soakExpected, and SOAK_EXPECTED in its message, which
+		// the log filter looks for). The method wrapper treats any other exception as a
+		// violation, so an unexpected error (an ERR_FIBER_* after a resume, say) cannot pass for
+		// the planned one just because Meteor sanitises both to the same 500.
+		const plain = () =>
+			Object.assign(new Error(`SOAK_EXPECTED ${kind} ${token}`), {
+				soakExpected: token,
+			});
 		try {
 			switch (kind) {
 				case "meteorBefore":
@@ -739,40 +858,70 @@ legacyMethods({
 					SyncBoards.findOne({ owner: expect.userId });
 					throw new Meteor.Error("soak-expected", kind, { token });
 				case "plainBefore":
-					throw new Error(`soak plain error ${token}`);
+					throw plain();
 				case "plainAfter":
 					wait(rand(0, 3));
-					throw new Error(`soak plain error ${token}`);
+					throw plain();
 				case "wrappedReject":
-					Fiber.wrap(() =>
-						Promise.reject(new Meteor.Error("soak-expected", kind, { token })),
+					checkedWrap(
+						() =>
+							Promise.reject(
+								new Meteor.Error("soak-expected", kind, { token }),
+							),
+						"rejecting helper",
 					)();
 					break;
 				case "duplicateKey":
 					SyncMarks.insert({ _id: `dup-${token}` });
 					try {
 						SyncMarks.insert({ _id: `dup-${token}` });
+					} catch (error) {
+						if (error.code !== 11000) throw error;
+						throw Object.assign(
+							new Error(`SOAK_EXPECTED duplicateKey ${token}: ${error.code}`),
+							{ soakExpected: token },
+						);
 					} finally {
 						SyncMarks.remove({ _id: `dup-${token}` });
 					}
 					break;
 				case "checkFail":
 					wait(1);
-					check(kind, Number);
+					try {
+						check(kind, Number);
+					} catch (error) {
+						if (error.errorType !== "Match.Error") throw error;
+						error.message = `SOAK_EXPECTED checkFail ${token}: ${error.message}`;
+						error.stack = `${error.message}\n${String(error.stack).split("\n").slice(1).join("\n")}`;
+						error.soakExpected = token;
+						throw error;
+					}
 					break;
 				default:
 					throw new Meteor.Error("soak-bad-kind", kind);
 			}
+			errorSeen.set(token, "returned");
 			return { token, unexpected: "returned" };
+		} catch (error) {
+			const planned =
+				error.soakExpected === token ||
+				(error.error === "soak-expected" && error.details?.token === token);
+			errorSeen.set(
+				token,
+				planned ? kind : `unexpected ${error.code ?? error.name}`,
+			);
+			throw error;
 		} finally {
-			seen();
+			finallyCounts.set(token, (finallyCounts.get(token) ?? 0) + 1);
 		}
 	},
 
 	"soak.finallyCount"(token, expect, of) {
 		const n = finallyCounts.get(of) ?? 0;
+		const thrown = errorSeen.get(of) ?? null;
 		finallyCounts.delete(of);
-		return { token, ...expect, n };
+		errorSeen.delete(of);
+		return { token, ...expect, n, thrown };
 	},
 
 	"soak.unblockSlow": {
@@ -832,6 +981,17 @@ legacyMethods({
 		const jobs = [`${token}-defer`, `${token}-timeout`];
 		const job = (id) => () => {
 			const inFiberAtEntry = Fiber.inFiber();
+			const entry = contextSnapshot();
+			// Each callback must run once: a second run, even after the client has checked and
+			// removed the job record, is a violation. The last 2000 job ids are kept (about two
+			// minutes of jobs), a bounded history so that it does not show up as heap growth.
+			const runs = (jobRuns.get(id) ?? 0) + 1;
+			jobRuns.set(id, runs);
+			if (jobRuns.size > 2000) jobRuns.delete(jobRuns.keys().next().value);
+			if (runs > 1) {
+				counters.timerRanTwice++;
+				console.log(`SOAK_VIOLATION timer callback ${id} ran ${runs} times`);
+			}
 			pending.background++;
 			// jobAls marks this callback's own context: if a resumed fiber ran in another
 			// context, the snapshots show whose.
@@ -851,6 +1011,7 @@ legacyMethods({
 									alsToken: als.getStore()?.token,
 									inFiberAtEntry,
 									userIdInTimer: currentUserId(),
+									entry,
 									before,
 									after,
 								},
@@ -888,12 +1049,14 @@ legacyMethods({
 					token,
 					list: Array.from({ length: 200 }, (_, i) => `${token}-${i}`),
 				};
+				const started = Date.now();
 				wait(ms);
+				const elapsed = Date.now() - started;
 				let ok = graph.token === token && graph.list[199] === `${token}-199`;
 				for (let i = 0; ok && i < buffer.length; i++)
 					ok = buffer[i] === (seed[i % 32] ^ (i & 0xff));
 				assertThat(ok, "long", token, "stack-held data changed while parked");
-				return { token, ...expect, ms };
+				return { token, ...expect, ms, elapsed };
 			} finally {
 				pending.long--;
 			}
@@ -1129,12 +1292,22 @@ legacyMethods({
 			[...refusalHandled.keys()].filter((k) => k.startsWith(`${of}:`));
 		for (let i = 0; i < 150 && keys().length === 0; i++) wait(20);
 		refusalChecked.add(of);
+		if (refusalChecked.size > 1000)
+			refusalChecked.delete(refusalChecked.values().next().value);
 		const out = {};
 		for (const key of keys()) {
 			out[key.slice(of.length + 1)] = refusalHandled.get(key);
 			refusalHandled.delete(key);
 		}
 		return { token, ...expect, handled: out };
+	},
+
+	"soak.leakProbe"(token, expect) {
+		// What a Meteor timer callback of this method sees (meteorUnblockLeak lane).
+		const seen = Fiber.await(
+			new Promise((ok) => Meteor.defer(() => ok(contextSnapshot()))),
+		);
+		return { token, ...expect, seen };
 	},
 
 	"soak.whoami"(token, expect) {
@@ -1363,7 +1536,9 @@ Meteor.publish("soak.board", function (token) {
 	check(token, String);
 	this.soakToken = token;
 	if (!this.userId) throw new Meteor.Error("soak-denied", "login required");
-	this.unblock?.();
+	// No this.unblock() here: Meteor's ddp-server then leaks this publication's invocation into
+	// later methods of the connection (test/meteor-soak/README.md). The meteorUnblockLeak lane
+	// uses soak.boardUnblock on connections of its own instead.
 	const expect = { userId: this.userId, connId: this.connection?.id ?? null };
 	return inContext(token, () => {
 		verifyPub("board entry", token, this, expect);
@@ -1382,6 +1557,22 @@ Meteor.publish("soak.board", function (token) {
 	});
 });
 
+// The board publication with this.unblock(), only for the meteorUnblockLeak lane.
+Meteor.publish("soak.boardUnblock", function (token) {
+	check(token, String);
+	this.soakToken = token;
+	if (!this.userId) throw new Meteor.Error("soak-denied", "login required");
+	const expect = { userId: this.userId, connId: this.connection?.id ?? null };
+	return inContext(token, () => {
+		// Wait first, so that the lane's method is already queued when unblock() runs: that is
+		// when Meteor processes it inside this publication's context.
+		wait(20);
+		this.unblock();
+		verifyPub("boardUnblock after wait", token, this, expect);
+		return Boards.find({ owner: this.userId }, { fields: { owner: 1, n: 1 } });
+	});
+});
+
 Meteor.publish("soak.denied", (token) => {
 	check(token, String);
 	return inContext(token, () => {
@@ -1391,10 +1582,14 @@ Meteor.publish("soak.denied", (token) => {
 });
 
 const SyncObserve = {
-	changes: Fiber.wrap((cursor, callbacks) =>
-		cursor.observeChangesAsync(callbacks),
+	changes: checkedWrap(
+		(cursor, callbacks) => cursor.observeChangesAsync(callbacks),
+		"observeChangesAsync",
 	),
-	observe: Fiber.wrap((cursor, callbacks) => cursor.observeAsync(callbacks)),
+	observe: checkedWrap(
+		(cursor, callbacks) => cursor.observeAsync(callbacks),
+		"observeAsync",
+	),
 };
 
 Meteor.publish("soak.manual", function (token, mode) {
@@ -1607,10 +1802,11 @@ function spawnWorker(poolSize) {
 		counters.violations++;
 	});
 	worker.on("exit", (code) => {
-		if (!entry.expectExit) {
+		// A retired worker leaves with process.exit(0), a terminated one with code 1.
+		if (entry.expectExit !== code) {
 			counters.workerUnexpectedExits++;
 			console.log(
-				`SOAK_VIOLATION worker ${id} exited unexpectedly with ${code}`,
+				`SOAK_VIOLATION worker ${id} exited unexpectedly with ${code} (expected ${entry.expectExit})`,
 			);
 		}
 		workerLog.exits.push({ id, code });
@@ -1692,7 +1888,8 @@ function recycle(entry) {
 				`SOAK_VIOLATION retiring worker ${entry.id}: ${JSON.stringify(st)}`,
 			);
 		}
-		entry.expectExit = true;
+		entry.expectExit = 0;
+		entry.retiredAt = Date.now();
 		entry.worker.postMessage({ type: "exit" });
 	};
 	done();
@@ -1714,7 +1911,7 @@ function terminateParkedWorker() {
 		job.catch(() => {});
 		// The worker answers once all five fibers wait.
 		const { live } = await parked;
-		entry.expectExit = true;
+		entry.expectExit = 1;
 		const code = await entry.worker.terminate();
 		workerLog.terminatedParked++;
 		return { parkedLive: live, exitCode: code };
@@ -1730,9 +1927,15 @@ function workerStats() {
 						...st,
 						id: entry.id,
 						retiring: entry.retiring,
+						retiredForMs: entry.retiredAt ? Date.now() - entry.retiredAt : null,
 						expectedPool: entry.expectedPool,
 					}
-				: { id: entry.id, timeout: true, retiring: entry.retiring };
+				: {
+						id: entry.id,
+						timeout: true,
+						retiring: entry.retiring,
+						retiredForMs: entry.retiredAt ? Date.now() - entry.retiredAt : null,
+					};
 		}),
 	);
 }
@@ -1853,6 +2056,8 @@ WebApp.handlers.get("/soak/stats", async (req, res) => {
 		recentViolations,
 		pending,
 		hooks,
+		loginsByConn: Object.fromEntries(loginsByConn),
+		rejectedByConn: Object.fromEntries(rejectedByConn),
 		housekeepingTicks,
 		crudCounter: counter?.n ?? null,
 		ledgerCount,
@@ -1868,6 +2073,11 @@ WebApp.handlers.get("/soak/stats", async (req, res) => {
 
 WebApp.handlers.get("/soak/admin", async (req, res) => {
 	if (req.query.pause !== undefined) paused = req.query.pause === "1";
+	if (req.query.teardown) teardown = true;
+	if (req.query.clearLogins) {
+		loginsByConn.clear();
+		rejectedByConn.clear();
+	}
 	if (req.query.clearLedger) await Ledger.removeAsync({});
 	if (req.query.terminateParkedWorker) {
 		try {

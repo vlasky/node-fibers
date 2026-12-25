@@ -13,7 +13,8 @@
 //   node scripts/meteor-soak.mjs <meteor release> [options]
 //     --package <spec>       package to install (default @vlasky/fibers@latest)
 //     --minutes <n>          length of the core scenario (default 30)
-//     --short                a quick local check: 3 minutes, shorter phases
+//     --short                a quick local check: 3 minutes (runs of 5 minutes or less always
+//                            use the short phases)
 //     --scenarios <list>     comma list of core,reload,shutdown (default all three)
 //     --lanes <list>         comma list of core lanes to run (default all)
 //     --reloads <n>          reload cycles (default 6, short 3)
@@ -21,7 +22,9 @@
 //     --port <n>             meteor run port (default 3999; Mongo takes port + 1)
 //     --server <file>        use this file as server/main.js (fault-injection checks)
 //     --app <dir>            reuse an existing app directory (development of the soak itself)
-//     --report <file>        also write the results as JSON
+//     --report <file>        also write the results as JSON (rewritten after every drain, and
+//                            on interruption, so a cut-off run still leaves its results)
+//     --help                 this text
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
@@ -64,8 +67,21 @@ const { values: opts, positionals } = parseArgs({
 		server: { type: "string" },
 		app: { type: "string" },
 		report: { type: "string" },
+		help: { type: "boolean", default: false },
 	},
 });
+if (opts.help) {
+	const header = readFileSync(fileURLToPath(import.meta.url), "utf8")
+		.split("\n")
+		.filter((line) => line.startsWith("//"))
+		.map((line) => line.replace(/^\/\/ ?/, ""));
+	console.log(
+		header
+			.slice(0, header.findIndex((l) => l.trim().startsWith("--help")) + 1)
+			.join("\n"),
+	);
+	process.exit(0);
+}
 const release = positionals[0];
 if (!release) {
 	console.error(
@@ -80,7 +96,11 @@ const laneNames = opts.lanes
 	? opts.lanes.split(",").map((s) => s.trim())
 	: Object.keys(LANES);
 for (const name of laneNames)
-	if (!LANES[name]) throw new Error(`unknown lane ${name}`);
+	if (!Object.hasOwn(LANES, name)) throw new Error(`unknown lane ${name}`);
+if (opts.lanes && !scenarios.includes("core"))
+	throw new Error(
+		"--lanes selects core lanes, but the core scenario is not selected",
+	);
 for (const name of scenarios)
 	if (!["core", "reload", "shutdown"].includes(name))
 		throw new Error(`unknown scenario ${name}`);
@@ -97,26 +117,38 @@ if (
 	throw new Error(
 		`--reloads must be a whole number, at least 1 (got ${opts.reloads})`,
 	);
+if (
+	opts["pool-size"] !== undefined &&
+	!(
+		Number.isInteger(Number(opts["pool-size"])) &&
+		Number(opts["pool-size"]) >= 0
+	)
+)
+	throw new Error(
+		`--pool-size must be a whole number, 0 or more (got ${opts["pool-size"]})`,
+	);
 if (!Number.isInteger(port) || port < 1 || port > 65534)
 	throw new Error(`--port must be a port number (got ${opts.port})`);
 const windows = process.platform === "win32";
 const MiB = 1024 * 1024;
 
-// Phase lengths scale with the run; short runs are an indicative check only.
+// Phase lengths scale with the run; short runs are an indicative check only. Runs of 5 minutes
+// or less use the short phases, so that they still get a burst and two drains.
 const minute = 60_000;
 const coreMs = minutes * minute;
+const quick = short || minutes <= 5;
 const plan = {
-	warmupMs: short
-		? 45_000
+	warmupMs: quick
+		? Math.min(45_000, coreMs * 0.5)
 		: Math.min(30 * minute, Math.max(3 * minute, coreMs * 0.15)),
-	drainEveryMs: short
+	drainEveryMs: quick
 		? 40_000
 		: Math.min(30 * minute, Math.max(3 * minute, coreMs / 6)),
-	burstEveryMs: short
-		? 30_000
+	burstEveryMs: quick
+		? Math.min(30_000, coreMs * 0.3)
 		: Math.min(10 * minute, Math.max(90_000, coreMs / 12)),
-	longMs: short ? [2_000, 8_000] : [5_000, 45_000],
-	longCohort: short ? 4 : 8,
+	longMs: quick ? [2_000, 8_000] : [5_000, 45_000],
+	longCohort: quick ? 4 : 8,
 	users: 6,
 	connsPerUser: 2,
 	anonConns: 2,
@@ -275,9 +307,15 @@ function onLine(line) {
 		fail("the server is crashing");
 	m = line.match(/SOAK_SHUTDOWN (begin|done|failed) ?(.*)/);
 	if (m) {
-		if (m[1] === "begin") seen.shutdownBegin = JSON.parse(m[2]);
-		else if (m[1] === "done") seen.shutdownDone = JSON.parse(m[2]);
-		else fail(`graceful shutdown failed: ${m[2]}`);
+		let data = null;
+		try {
+			data = m[1] === "failed" ? null : JSON.parse(m[2]);
+		} catch {
+			fail(`unreadable shutdown line: ${line}`);
+		}
+		if (m[1] === "begin") seen.shutdownBegin = data;
+		else if (m[1] === "done") seen.shutdownDone = data;
+		else if (!tearingDown) fail(`graceful shutdown failed: ${m[2]}`);
 	}
 	// While the driver tears the app down, Mongo goes away under the server: only crashes and
 	// fibers errors count then.
@@ -304,15 +342,24 @@ function startMeteor() {
 			env: { ...process.env, SERVER_NODE_OPTIONS: "--expose-gc" },
 		},
 	);
-	let buffer = "";
-	const onData = (d) => {
-		buffer += d;
-		const lines = buffer.split(/\r?\n/);
-		buffer = lines.pop();
-		for (const line of lines) onLine(line);
+	spawnedPids.add(server.pid);
+	// One partial-line buffer per stream: interleaved chunks of stdout and stderr must not
+	// splice lines together.
+	const reader = (stream) => {
+		let buffer = "";
+		stream.setEncoding("utf8");
+		stream.on("data", (d) => {
+			buffer += d;
+			const lines = buffer.split(/\r?\n/);
+			buffer = lines.pop();
+			for (const line of lines) onLine(line);
+		});
+		stream.on("end", () => {
+			if (buffer) onLine(buffer);
+		});
 	};
-	server.stdout.on("data", onData);
-	server.stderr.on("data", onData);
+	reader(server.stdout);
+	reader(server.stderr);
 	server.on("exit", (code) => {
 		if (!stopping) fail(`meteor run exited (${code})`);
 	});
@@ -333,44 +380,74 @@ function stopMeteor() {
 	}
 }
 
-/**
- * Processes still running from the app directory (server, mongod, the meteor tool), without
- * this driver. Null when the process list could not be read.
- */
-function appProcesses() {
-	const own = new Set([process.pid, process.ppid]);
+/** All processes: pid, parent pid and command line; null when the list could not be read. */
+function processList() {
 	if (windows) {
 		const r = spawnSync(
 			"powershell",
 			[
 				"-NoProfile",
 				"-Command",
-				"Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
+				"Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress",
 			],
-			{ encoding: "utf8" },
+			{ encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
 		);
 		if (r.status !== 0) return null;
-		let list;
 		try {
-			list = JSON.parse(r.stdout);
+			return [].concat(JSON.parse(r.stdout)).map((p) => ({
+				pid: p.ProcessId,
+				ppid: p.ParentProcessId,
+				command: p.CommandLine ?? "",
+			}));
 		} catch {
 			return null;
 		}
-		return []
-			.concat(list)
-			.filter((p) => p.CommandLine?.includes(app) && !own.has(p.ProcessId))
-			.map((p) => ({ pid: p.ProcessId, command: p.CommandLine }));
 	}
-	const r = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+	const r = spawnSync("ps", ["-axo", "pid=,ppid=,command="], {
+		encoding: "utf8",
+		maxBuffer: 64 * 1024 * 1024,
+	});
 	if (r.status !== 0) return null;
 	return r.stdout
 		.split("\n")
-		.filter((l) => l.includes(app))
+		.filter((l) => l.trim())
 		.map((l) => {
-			const [pid, ...rest] = l.trim().split(/\s+/);
-			return { pid: Number(pid), command: rest.join(" ") };
-		})
-		.filter((p) => !own.has(p.pid));
+			const [pid, ppid, ...rest] = l.trim().split(/\s+/);
+			return { pid: Number(pid), ppid: Number(ppid), command: rest.join(" ") };
+		});
+}
+
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// The app path as a whole path component: /tmp/x/app matches /tmp/x/app/... but not
+// /tmp/x/app-backup.
+const appPathPattern = new RegExp(
+	`${escapeRegExp(app)}(?=$|[\\\\/\\s"'])`,
+	windows ? "i" : "",
+);
+const spawnedPids = new Set();
+
+/**
+ * Processes of this app: descendants of the meteor run this driver started (the tool, the
+ * server, mongod, whatever their arguments) and processes whose command line names the app
+ * directory. Never this driver or its parent. Null when the process list could not be read.
+ */
+function appProcesses() {
+	const list = processList();
+	if (!list) return null;
+	const own = new Set([process.pid, process.ppid]);
+	const ours = new Set(spawnedPids);
+	for (let grew = true; grew; ) {
+		grew = false;
+		for (const p of list)
+			if (!ours.has(p.pid) && ours.has(p.ppid)) {
+				ours.add(p.pid);
+				grew = true;
+			}
+	}
+	return list.filter(
+		(p) =>
+			!own.has(p.pid) && (ours.has(p.pid) || appPathPattern.test(p.command)),
+	);
 }
 
 /** The app's server processes (node .meteor/local/build/main.js); null if unknown. */
@@ -446,11 +523,20 @@ const env = {
 	counts: {
 		crudOk: 0,
 		httpCrudOk: 0,
-		loginOk: 0,
-		blockedOk: 0,
 		meteorPublicationLeak: 0,
+		meteorPublicationClean: 0,
 		ledgerSinceClear: 0,
 		refusalKinds: new Set(),
+	},
+	// Successful logins and refused ones by connection id since the last drain, compared with
+	// the server's onLogin / validateLoginAttempt records.
+	loginsByConn: new Map(),
+	rejectedByConn: new Map(),
+	noteLogin(session) {
+		env.loginsByConn.set(session, (env.loginsByConn.get(session) ?? 0) + 1);
+	},
+	noteRejected(session) {
+		env.rejectedByConn.set(session, (env.rejectedByConn.get(session) ?? 0) + 1);
 	},
 	recorder,
 	onViolation: (message) => fail(`client saw: ${message}`),
@@ -460,6 +546,8 @@ const env = {
 
 let admitting = true;
 let inFlight = 0;
+// The stall clock starts when the core scenario admits load and advances only on completed
+// operations (not on skips or failures).
 let lastProgress = Date.now();
 
 async function guarded(promise) {
@@ -468,7 +556,6 @@ async function guarded(promise) {
 		return await promise;
 	} finally {
 		inFlight--;
-		lastProgress = Date.now();
 	}
 }
 
@@ -481,6 +568,7 @@ async function loop(conn, lanes, stopAt) {
 		const lane = pickLane(lanes, !conn.username);
 		if (!lane) return; // no lane in the selection runs anonymously
 		const status = await guarded(runOp(env, conn, lane));
+		if (status === "ok") lastProgress = Date.now();
 		if (status === "failed") {
 			const last = recorder.failures.at(-1);
 			fail(`lane ${lane}: ${last?.error} (token ${last?.token})`);
@@ -515,9 +603,11 @@ async function longCohort(conns, stopAt) {
 							ms,
 						);
 						conn.ident(r, token, "long");
+						checkParked(r, ms, performance.now() - t0, "long");
 					})(),
 				);
 				recorder.ok("long", performance.now() - t0);
+				lastProgress = Date.now();
 			} catch (error) {
 				recorder.fail("long", token, error);
 				fail(`lane long: ${error.message}`);
@@ -527,6 +617,19 @@ async function longCohort(conns, stopAt) {
 	await Promise.all(
 		Array.from({ length: plan.longCohort }, (_, i) => worker(i)),
 	);
+}
+
+/**
+ * A parked method must really have waited: an early resume must not pass for the requested
+ * time. Node runs a timer relative to the event loop's cached time, which lags while the loop is
+ * busy (a burst starting hundreds of fibers), so a timer can fire tens of milliseconds early by
+ * Date.now(); a resume that skipped the wait would come back at once.
+ */
+function checkParked(r, ms, clientMs, what) {
+	if (!(r.elapsed >= ms * 0.75 && clientMs >= ms * 0.75))
+		throw new Error(
+			`${what}: asked to wait ${ms} ms, the server waited ${r.elapsed} ms, the call took ${Math.round(clientMs)} ms`,
+		);
 }
 
 async function burst(conns) {
@@ -543,9 +646,11 @@ async function burst(conns) {
 		const clientSide = Array.from({ length: plan.clientBurst }, (_, i) => {
 			const conn = named[i % named.length];
 			const t = `${token}:${i}`;
-			return conn
-				.callWithin(60_000, "soak.long", t, 1500)
-				.then((r) => conn.ident(r, t, "burst long"));
+			const sent = performance.now();
+			return conn.callWithin(60_000, "soak.long", t, 1500).then((r) => {
+				conn.ident(r, t, "burst long");
+				checkParked(r, 1500, performance.now() - sent, "burst long");
+			});
 		});
 		const parked = admin("terminateParkedWorker=1");
 		const [w, r] = await guarded(
@@ -567,55 +672,118 @@ async function burst(conns) {
 	}
 }
 
-async function drain(index, phase) {
-	admitting = false;
-	const t0 = Date.now();
-	const settleMs = plan.longMs[1] + 30_000;
-	while (inFlight > 0 && Date.now() - t0 < settleMs && !aborted)
-		await sleep(100);
-	if (inFlight > 0) {
-		fail(
-			`drain ${index}: ${inFlight} operations still unanswered after ${settleMs / 1000} s (stall)`,
-		);
-		return;
-	}
-	await admin("pause=1");
-	// Three consecutive idle samples, polled from outside any fiber.
-	let good = 0;
-	let s;
-	const until = Date.now() + 60_000;
-	while (good < 3 && Date.now() < until && !aborted) {
-		s = await stats("?workers=1");
-		checkServerState(s, `drain ${index}`);
-		const idle =
-			s.stats.live === 0 &&
-			Object.values(s.pending).every((n) => n === 0) &&
-			s.workers.every((w) => !w.timeout && w.live === 0);
-		good = idle ? good + 1 : 0;
-		if (good < 3) await sleep(1000);
-	}
-	if (good < 3) {
-		fail(
-			`drain ${index}: not idle within 60 s: live ${s?.stats.live}, pending ${JSON.stringify(s?.pending)}, workers ${JSON.stringify(s?.workers?.map((w) => w.live))}`,
-		);
-		return;
-	}
+/** Worker problems in a stats sample; a retiring worker may lag briefly, not for 30 s. */
+function workerProblems(s) {
+	const problems = [];
 	const active = s.workers.filter((w) => !w.retiring);
 	if (active.length !== 3)
-		fail(`drain ${index}: ${active.length} workers instead of 3`);
-	for (const w of s.workers)
+		problems.push(`${active.length} workers instead of 3`);
+	for (const w of s.workers) {
+		if (w.retiring && (w.retiredForMs ?? 0) > 30_000)
+			problems.push(
+				`worker ${w.id} still there ${w.retiredForMs} ms after it was retired`,
+			);
+		if (w.timeout) {
+			if (!w.retiring) problems.push(`worker ${w.id} does not answer`);
+			continue;
+		}
 		if (
-			w.timeout ||
 			w.fibersCreated !== w.live + w.pooled + w.released ||
 			w.pooled > w.poolSize ||
 			w.poolSize !== w.expectedPool ||
 			w.refused !== 0
 		)
-			fail(`drain ${index}: worker ${w.id} stats ${JSON.stringify(w)}`);
-	const g = await stats("?gc=1");
-	checkServerState(g, `drain ${index}`);
-	// Exactly-once accounting of acknowledged writes and login hooks (exact only while no
-	// operation failed half-way).
+			problems.push(`worker ${w.id} stats ${JSON.stringify(w)}`);
+	}
+	return problems;
+}
+
+/** Idle: no live fiber, nothing pending, every worker idle and consistent. */
+function idleProblems(s) {
+	const problems = workerProblems(s);
+	if (s.stats.live !== 0) problems.push(`live ${s.stats.live}`);
+	const busy = Object.entries(s.pending).filter(([, n]) => n !== 0);
+	if (busy.length)
+		problems.push(`pending ${JSON.stringify(Object.fromEntries(busy))}`);
+	for (const w of s.workers)
+		if (!w.timeout && w.live !== 0)
+			problems.push(`worker ${w.id} live ${w.live}`);
+	return problems;
+}
+
+/**
+ * Stops admission, waits for in-flight operations, pauses the server's own background work,
+ * then requires three consecutive idle samples (polled from outside any fiber) and an idle
+ * sample after the forced GC as well. Returns the GC sample, or null after a failure.
+ */
+async function settle(where, settleMs) {
+	const t0 = Date.now();
+	while (inFlight > 0 && Date.now() - t0 < settleMs && !aborted)
+		await sleep(100);
+	if (inFlight > 0) {
+		fail(
+			`${where}: ${inFlight} operations still unanswered after ${settleMs / 1000} s (stall)`,
+		);
+		return null;
+	}
+	const paused = await admin("pause=1");
+	if (paused?.paused !== true) {
+		fail(
+			`${where}: the server did not confirm the pause (${JSON.stringify(paused)})`,
+		);
+		return null;
+	}
+	let good = 0;
+	let s;
+	let problems = [];
+	const until = Date.now() + 60_000;
+	while (good < 3 && Date.now() < until && !aborted) {
+		s = await stats("?workers=1");
+		checkServerState(s, where);
+		problems = idleProblems(s);
+		good = problems.length === 0 ? good + 1 : 0;
+		if (good < 3) await sleep(1000);
+	}
+	if (good < 3) {
+		fail(`${where}: not idle within 60 s: ${problems.join("; ")}`);
+		return null;
+	}
+	const g = await stats("?gc=1&workers=1");
+	checkServerState(g, where);
+	const after = idleProblems(g);
+	if (after.length) {
+		fail(`${where}: not idle at the memory sample: ${after.join("; ")}`);
+		return null;
+	}
+	if (g.gcAvailable && g.gcRuns === 0)
+		fail(`${where}: the forced GC did not run`);
+	return { g, settleMs: Date.now() - t0 };
+}
+
+/** Logins and refusals per connection: the client's record must equal the server's. */
+async function compareLogins(where, g) {
+	const diff = (mine, theirs, what) => {
+		const keys = new Set([...mine.keys(), ...Object.keys(theirs)]);
+		for (const key of keys)
+			if ((mine.get(key) ?? 0) !== (theirs[key] ?? 0))
+				fail(
+					`${where}: ${what} on connection ${key}: client ${mine.get(key) ?? 0}, server ${theirs[key] ?? 0}`,
+				);
+	};
+	diff(env.loginsByConn, g.loginsByConn, "logins (onLogin)");
+	diff(
+		env.rejectedByConn,
+		g.rejectedByConn,
+		"refused logins (validateLoginAttempt)",
+	);
+}
+
+async function drain(index, phase) {
+	admitting = false;
+	const settled = await settle(`drain ${index}`, plan.longMs[1] + 30_000);
+	if (!settled) return;
+	const { g, settleMs } = settled;
+	// Exactly-once accounting (exact only while no operation failed half-way).
 	if (recorder.failures.length === 0) {
 		const expected = env.counts.crudOk + env.counts.httpCrudOk;
 		if (g.crudCounter !== expected)
@@ -626,20 +794,13 @@ async function drain(index, phase) {
 			fail(
 				`drain ${index}: ${g.ledgerCount} ledger entries for ${env.counts.ledgerSinceClear} acknowledged writes`,
 			);
-		if (g.hooks.onLogin !== env.counts.loginOk)
-			fail(
-				`drain ${index}: onLogin ran ${g.hooks.onLogin} times for ${env.counts.loginOk} logins`,
-			);
-		if (g.hooks.validateRejected !== env.counts.blockedOk)
-			fail(
-				`drain ${index}: validateLoginAttempt rejected ${g.hooks.validateRejected}, expected ${env.counts.blockedOk}`,
-			);
+		await compareLogins(`drain ${index}`, g);
 	}
 	drains.push({
 		index,
 		phase,
 		atMs: Date.now() - coreStartedAt,
-		settleMs: Date.now() - t0,
+		settleMs,
 		live: g.stats.live,
 		fibersCreated: g.stats.fibersCreated,
 		pooled: g.stats.pooled,
@@ -651,7 +812,7 @@ async function drain(index, phase) {
 		external: g.memory.external,
 		arrayBuffers: g.memory.arrayBuffers,
 		gcRuns: g.gcRuns,
-		workers: s.workers.map((w) => ({
+		workers: g.workers.map((w) => ({
 			id: w.id,
 			created: w.fibersCreated,
 			poolSize: w.poolSize,
@@ -661,9 +822,17 @@ async function drain(index, phase) {
 	log(
 		`drain ${index} (${phase}): live ${d.live}, created ${d.fibersCreated}, pooled ${d.pooled}, released ${d.released}, heap ${(d.heapUsed / MiB).toFixed(1)} MiB, rss ${(d.rss / MiB).toFixed(1)} MiB, settled in ${(d.settleMs / 1000).toFixed(1)} s`,
 	);
-	await admin("pause=0&clearLedger=1");
-	env.counts.ledgerSinceClear = 0;
+	writeReport("running");
+	await resume();
 	admitting = true;
+}
+
+/** Resumes the server's background work and starts the next accounting window. */
+async function resume() {
+	await admin("pause=0&clearLedger=1&clearLogins=1");
+	env.counts.ledgerSinceClear = 0;
+	env.loginsByConn.clear();
+	env.rejectedByConn.clear();
 }
 
 let coreStartedAt = 0;
@@ -689,6 +858,7 @@ async function core() {
 	log(`core: ${minutes} min, lanes ${laneNames.join(",")}`);
 	const conns = await openConns();
 	coreStartedAt = Date.now();
+	lastProgress = coreStartedAt;
 	const stopAt = coreStartedAt + coreMs;
 	const loops = [];
 	for (const conn of conns)
@@ -742,48 +912,69 @@ async function core() {
 	return { peak, burstPeak };
 }
 
-function slopePerHour(points) {
-	const n = points.length;
-	if (n < 2) return 0;
-	const mx = points.reduce((s, p) => s + p.x, 0) / n;
-	const my = points.reduce((s, p) => s + p.y, 0) / n;
-	let num = 0;
-	let den = 0;
-	for (const p of points) {
-		num += (p.x - mx) * (p.y - my);
-		den += (p.x - mx) ** 2;
-	}
-	return den === 0 ? 0 : (num / den) * 3_600_000;
+/** Theil-Sen slope (median of pairwise slopes) per hour: robust to single noisy samples. */
+function theilSenPerHour(points) {
+	const slopes = [];
+	for (let a = 0; a < points.length; a++)
+		for (let b = a + 1; b < points.length; b++)
+			if (points[b].x !== points[a].x)
+				slopes.push((points[b].y - points[a].y) / (points[b].x - points[a].x));
+	if (slopes.length === 0) return 0;
+	slopes.sort((p, q) => p - q);
+	const mid = slopes.length / 2;
+	const median = Number.isInteger(mid)
+		? (slopes[mid - 1] + slopes[mid]) / 2
+		: slopes[Math.floor(mid)];
+	return median * 3_600_000;
 }
 
+/**
+ * Memory after forced GCs at the drains, from the end of the warm-up on. A metric fails when
+ * it keeps rising: its robust slope over the whole window exceeds a limit that shrinks as the
+ * window grows (a longer window measures a slope more precisely), its slope over the last third
+ * of the drains is still at least half that (not levelled off), and it grew by more than a
+ * small floor. Heap used is the main signal; RSS (stack pages, allocator caches) only fails on
+ * a much steeper rise. Enforced with 5 drains or more over 20 minutes or more, all with a
+ * forced GC; otherwise indicative.
+ */
 function memoryVerdict() {
 	const base = drains.find((d) => d.phase === "warm-up end");
-	if (!base || drains.length < 3) {
-		check("memory", true, `only ${drains.length} drains: not assessed`, {
-			indicative: true,
-		});
+	const series = base ? drains.filter((d) => d.atMs >= base.atMs) : [];
+	if (series.length < 3) {
+		check(
+			"memory",
+			true,
+			`only ${series.length} drains after the warm-up: not assessed`,
+			{
+				indicative: true,
+			},
+		);
 		return;
 	}
-	const last = drains.at(-1);
+	const last = series.at(-1);
 	const spanMs = last.atMs - base.atMs;
-	const indicative = spanMs < plan.memoryEnforcedAfterMs;
-	const series = drains.filter((d) => d.atMs >= base.atMs);
-	const third = Math.max(1, Math.floor(series.length / 3));
-	const persistent = (key) =>
-		Math.min(...series.slice(-third).map((d) => d[key])) >
-		Math.max(...series.slice(0, third).map((d) => d[key]));
-	for (const [key, floor, share] of [
-		["heapUsed", 16 * MiB, 0.1],
-		["rss", 64 * MiB, 0.15],
+	const spanH = spanMs / 3_600_000;
+	const allGc = series.every((d) => d.gcRuns > 0);
+	const indicative =
+		spanMs < plan.memoryEnforcedAfterMs || series.length < 5 || !allGc;
+	const tail = series.slice(-Math.max(3, Math.ceil(series.length / 3)));
+	const scale = Math.sqrt(0.5 / Math.max(spanH, 1 / 60));
+	for (const [key, slopeLimit, floor, share] of [
+		["heapUsed", Math.min(10, Math.max(4, 8 * scale)) * MiB, 4 * MiB, 0.02],
+		["rss", Math.min(96, Math.max(16, 64 * scale)) * MiB, 64 * MiB, 0.15],
 	]) {
+		const points = (list) => list.map((d) => ({ x: d.atMs, y: d[key] }));
+		const slope = theilSenPerHour(points(series));
+		const tailSlope = theilSenPerHour(points(tail));
 		const growth = last[key] - base[key];
-		const limit = Math.max(floor, base[key] * share);
-		const slope = slopePerHour(series.map((d) => ({ x: d.atMs, y: d[key] })));
-		const ok = !(growth > limit && persistent(key));
+		const floorBytes = Math.max(floor, base[key] * share);
+		const rising =
+			slope > slopeLimit && tailSlope > slopeLimit / 2 && growth > floorBytes;
+		const mib = (b) => (b / MiB).toFixed(1);
 		check(
 			`memory ${key}`,
-			ok,
-			`${(base[key] / MiB).toFixed(1)} -> ${(last[key] / MiB).toFixed(1)} MiB over ${(spanMs / minute).toFixed(1)} min (growth ${(growth / MiB).toFixed(1)} MiB, limit ${(limit / MiB).toFixed(1)} MiB, slope ${(slope / MiB).toFixed(1)} MiB/h)${indicative ? ", indicative only (measured window under 20 min)" : ""}`,
+			!rising,
+			`${mib(base[key])} -> ${mib(last[key])} MiB over ${(spanMs / minute).toFixed(1)} min, ${series.length} drains: slope ${mib(slope)} MiB/h (limit ${mib(slopeLimit)}), last-third slope ${mib(tailSlope)} MiB/h, growth ${mib(growth)} MiB (floor ${mib(floorBytes)})${indicative ? `, indicative only (${!allGc ? "no forced GC" : "needs 5 drains over 20 min"})` : ""}`,
 			{ indicative },
 		);
 	}
@@ -814,14 +1005,13 @@ function reuseVerdict({ peak, burstPeak }) {
 	const base = drains.find((d) => d.phase === "warm-up end");
 	const half = drains[Math.floor(drains.length / 2)];
 	if (base && drains.length >= 5) {
-		const spanMs = last.atMs - base.atMs;
 		const grew = last.fibersCreated - half.fibersCreated;
 		const allowed = Math.max(32, Math.round(half.fibersCreated * 0.1));
 		check(
 			"fibersCreated levels off",
 			grew <= allowed,
-			`${half.fibersCreated} at drain ${half.index} -> ${last.fibersCreated} (allowed +${allowed})${spanMs < plan.memoryEnforcedAfterMs ? ", indicative only (measured window under 20 min)" : ""}`,
-			{ indicative: spanMs < plan.memoryEnforcedAfterMs },
+			`${half.fibersCreated} at drain ${half.index} -> ${last.fibersCreated} (allowed +${allowed}), indicative only: a burst that happens to coincide with more background load can set a new, legitimate peak`,
+			{ indicative: true },
 		);
 	}
 }
@@ -889,7 +1079,7 @@ async function reloadScenario() {
 					await conn.ensure();
 				}
 				const lane = pickLane(lanes, !conn.username);
-				const status = await runOp(env, conn, lane, { tolerate });
+				const status = await guarded(runOp(env, conn, lane, { tolerate }));
 				if (status === "failed")
 					fail(`reload lane ${lane}: ${recorder.failures.at(-1)?.error}`);
 			} catch (error) {
@@ -932,6 +1122,7 @@ async function reloadScenario() {
 				watcher.close();
 			}
 		} else {
+			const sessions = conns.map((c) => c.client?.session);
 			restarting = true;
 			bootId = null;
 			writeFileSync(
@@ -953,13 +1144,31 @@ async function reloadScenario() {
 			// again with its resume token (same user id), gets a full board subscription with
 			// its own documents, and runs an identity-checked call.
 			loopsPaused = true;
-			while (loopsBusy > 0) await sleep(50);
-			const until = Date.now() + 120_000;
-			for (const conn of conns) {
+			const until = Date.now() + 120_000; // one deadline for the whole recovery
+			while (loopsBusy > 0 && Date.now() < until) await sleep(50);
+			for (const [k, conn] of conns.entries()) {
 				let recovered = false;
 				while (!recovered && !aborted && Date.now() < until) {
 					try {
-						await conn.ensure();
+						// A connection that still answers on its old session was not restarted
+						// with the server: drop it, so recovery proves a new session.
+						if (conn.client?.open && conn.client.session === sessions[k]) {
+							await sleep(200);
+							if (conn.client.open) conn.client.close();
+						}
+						await conn.ensure(until);
+						if (conn.client.session === sessions[k]) {
+							fail(
+								`reload ${cycle}: ${conn.username ?? "anonymous"} kept its old session`,
+							);
+							break;
+						}
+						if (conn.username && conn.lastLogin !== "resume") {
+							fail(
+								`reload ${cycle}: ${conn.username} logged in again without its resume token`,
+							);
+							break;
+						}
 						// A lost connection just after the restart is still possible: such
 						// operations count as disrupted and are retried; anything else fails.
 						const always = () => true;
@@ -1019,8 +1228,14 @@ async function reloadScenario() {
 				s.bootId === s0.bootId,
 				`boot ${s0.bootId} -> ${s.bootId}`,
 			);
-		// Keep the load going for a while on the new server before the next edit.
-		await sleep(short ? 5000 : 20_000);
+		// Keep the load going for a while on the new server, then check that it leaked
+		// nothing: the loops pause, and the server must settle to no live fiber and nothing
+		// pending, as at the core scenario's drains.
+		await sleep(quick ? 5000 : 20_000);
+		loopsPaused = true;
+		const settled = await settle(`reload ${cycle} leak check`, 30_000);
+		if (settled) await resume();
+		loopsPaused = false;
 		log(
 			`reload ${cycle} (${clientEdit ? "client" : "server"} edit) recovered in ${((Date.now() - t0) / 1000).toFixed(1)} s, boot ${s.bootId}`,
 		);
@@ -1046,11 +1261,20 @@ async function shutdownScenario() {
 		newToken("parkstream"),
 	);
 	await withDeadline(sub.ready, 30_000, "parked stream publication");
+	// With the server's own background work paused, exactly the 10 parked methods and the
+	// change-stream consumer are live: any other live fiber is a leak.
+	await admin("pause=1");
 	const s = await waitForServer(
-		(x) => x.pending.long === 10,
+		(x) => x.pending.long === 10 && x.pending.streamFibers === 1,
 		30_000,
 		"parked fibers",
 	);
+	check(
+		"shutdown: exactly the parked fibers live before the exit",
+		s.stats.live === 11,
+		`live ${s.stats.live}, expected 10 long methods + 1 change-stream consumer`,
+	);
+	const trigger = windows ? "http" : "SIGTERM";
 	// meteor run also sends SIGTERM to the old server on each reload: only this exit counts.
 	seen.shutdownBegin = null;
 	seen.shutdownDone = null;
@@ -1065,11 +1289,12 @@ async function shutdownScenario() {
 	)
 		await sleep(250);
 	check(
-		"shutdown: handler started with fibers parked",
-		seen.shutdownBegin?.long === 10 &&
-			seen.shutdownBegin.streamFibers >= 1 &&
-			seen.shutdownBegin.live >= 11,
-		JSON.stringify(seen.shutdownBegin),
+		`shutdown: the ${trigger} handler started with exactly the parked fibers live`,
+		seen.shutdownBegin?.how === trigger &&
+			seen.shutdownBegin.long === 10 &&
+			seen.shutdownBegin.streamFibers === 1 &&
+			seen.shutdownBegin.live === 11,
+		`${JSON.stringify(seen.shutdownBegin)}${windows ? " (Windows has no SIGTERM to send: an HTTP route calls the same handler)" : ""}`,
 	);
 	check(
 		"shutdown: cleanup fiber finished",
@@ -1185,7 +1410,14 @@ function summary(extra) {
 	}
 	const verdict = failures.length === 0 ? "PASS" : "FAIL";
 	console.log(`\nmeteor-soak ${release}: ${verdict}`);
-	if (opts.report)
+	writeReport(verdict);
+	return verdict;
+}
+
+/** The JSON report; written after every drain and on interruption too ("running"). */
+function writeReport(verdict) {
+	if (!opts.report) return;
+	try {
 		writeFileSync(
 			opts.report,
 			JSON.stringify(
@@ -1194,20 +1426,24 @@ function summary(extra) {
 					package: opts.package,
 					platform: `${process.platform}-${process.arch}`,
 					minutes,
+					poolSize: opts["pool-size"] ?? "default",
 					scenarios,
+					elapsedMinutes: (Date.now() - startedAt) / minute,
 					lanes: Object.fromEntries(recorder.lanes),
 					drains,
 					checks,
 					failures,
 					operationFailures: recorder.failures,
-					counts: env.counts,
+					counts: { ...env.counts, refusalKinds: [...env.counts.refusalKinds] },
 					verdict,
 				},
 				(key, value) => (key === "latencies" ? undefined : value),
 				2,
 			),
 		);
-	return verdict;
+	} catch (error) {
+		console.warn(`could not write the report: ${error.message}`);
+	}
 }
 
 // ---- main --------------------------------------------------------------------------------
@@ -1219,61 +1455,77 @@ process.on("unhandledRejection", (error) => {
 let upstream;
 let extra = {};
 let accountsFallback = null;
-let cleanedUp = false;
+let cleaning = null;
 
-async function cleanup() {
-	if (cleanedUp) return;
-	cleanedUp = true;
-	tearingDown = true;
-	expectExit = true;
-	stopMeteor();
-	upstream?.close();
-	// Wait for meteor run to exit and its output to end.
-	if (server && server.exitCode === null && server.signalCode === null)
-		await Promise.race([
-			new Promise((ok) => server.once("close", ok)),
-			sleep(20_000),
-		]);
-	await sleep(2000);
-	let left = appProcesses();
-	if (left === null) fail("cleanup: could not list processes");
-	else if (left.length > 0) {
-		console.log(
-			`killing leftover processes: ${left.map((p) => `${p.pid} ${p.command.slice(0, 80)}`).join("; ")}`,
-		);
-		for (const p of left) {
-			try {
-				if (windows)
-					spawnSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], {
-						stdio: "ignore",
-					});
-				else process.kill(p.pid, "SIGKILL");
-			} catch {}
-		}
+/** Stops the app and its Mongo, checks nothing is left, removes the app. Runs once. */
+function cleanup() {
+	cleaning ??= (async () => {
+		tearingDown = true;
+		expectExit = true;
+		// Mongo stops together with the server: tell the server to exit at once on SIGTERM
+		// instead of running its graceful path, which waits for Mongo.
+		await fetch(`${httpUrl}/soak/admin?teardown=1`, {
+			signal: AbortSignal.timeout(3000),
+		}).catch(() => {});
+		stopMeteor();
+		upstream?.close();
+		if (server && server.exitCode === null && server.signalCode === null)
+			await Promise.race([
+				new Promise((ok) => server.once("close", ok)),
+				sleep(20_000),
+			]);
 		await sleep(2000);
-		left = appProcesses();
-		if (left?.length)
-			fail(`cleanup: processes survived: ${left.map((p) => p.pid).join(", ")}`);
-	}
-	if (work) {
-		try {
-			rmSync(work, {
-				recursive: true,
-				force: true,
-				maxRetries: 5,
-				retryDelay: 1000,
-			});
-		} catch (error) {
-			console.warn(`could not remove ${work}: ${error.message}`);
+		let left = appProcesses();
+		if (left === null) fail("cleanup: could not list processes");
+		else if (left.length > 0) {
+			// The tree kill above should have ended everything; a sweep is a finding too.
+			sweptAfterStop = left.map((p) => `${p.pid} ${p.command.slice(0, 100)}`);
+			console.log(`killing leftover processes: ${sweptAfterStop.join("; ")}`);
+			for (const p of left) {
+				try {
+					if (windows)
+						spawnSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], {
+							stdio: "ignore",
+						});
+					else process.kill(p.pid, "SIGKILL");
+				} catch {}
+			}
+			await sleep(2000);
+			left = appProcesses();
+			if (left === null)
+				fail("cleanup: could not list processes after the sweep");
+			else if (left.length)
+				fail(
+					`cleanup: processes survived: ${left.map((p) => p.pid).join(", ")}`,
+				);
 		}
-	}
+		if (work) {
+			try {
+				rmSync(work, {
+					recursive: true,
+					force: true,
+					maxRetries: 5,
+					retryDelay: 1000,
+				});
+			} catch (error) {
+				console.warn(`could not remove ${work}: ${error.message}`);
+			}
+		}
+	})();
+	return cleaning;
 }
+let sweptAfterStop = null;
 
-// Interrupted (Ctrl-C, a cancelled job): stop the app and its Mongo before leaving.
+// Interrupted (Ctrl-C, a cancelled or timed-out job): keep the results so far, stop the app
+// and its Mongo, then leave. A second signal waits for the same cleanup.
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
 	process.on(signal, () => {
 		fail(`driver: interrupted by ${signal}`);
-		cleanup().finally(() => process.exit(130));
+		writeReport("interrupted");
+		cleanup().finally(() => {
+			writeReport("interrupted");
+			process.exit(130);
+		});
 	});
 
 try {
@@ -1354,12 +1606,16 @@ try {
 			reuseVerdict(extra);
 			coverageVerdict();
 		}
-		check(
-			"known Meteor ddp-server unblock leak (Meteor issue, not fibers): publication invocation seen in later timer callbacks",
-			env.counts.meteorPublicationLeak === 0,
-			`${env.counts.meteorPublicationLeak} timer callbacks saw Meteor.userId() of their own user through it`,
-			{ indicative: true },
-		);
+		if (laneNames.includes("meteorUnblockLeak")) {
+			const seen = env.counts.meteorPublicationLeak;
+			const total = seen + env.counts.meteorPublicationClean;
+			check(
+				"known Meteor ddp-server unblock leak (Meteor issue, not fibers)",
+				seen === 0,
+				`${seen} of ${total} meteorUnblockLeak probes saw the publication's invocation in a later method's timer callback`,
+				{ indicative: true },
+			);
+		}
 	}
 	if (!aborted && scenarios.includes("reload")) await reloadScenario();
 	if (!aborted && scenarios.includes("shutdown")) await shutdownScenario();
@@ -1370,6 +1626,14 @@ try {
 }
 // The verdict comes last: after the server stopped, its output was read to the end and the
 // leftover-process check ran, so late failures count.
+check(
+	"cleanup: meteor run stopped all its processes",
+	sweptAfterStop === null,
+	sweptAfterStop
+		? `swept: ${sweptAfterStop.join("; ")}`
+		: "nothing left to sweep",
+	{ indicative: true },
+);
 const verdict = summary(extra);
 if (verdict !== "PASS" && tail.length > 0)
 	console.log(`\nlast server output:\n${tail.slice(-40).join("\n")}`);
